@@ -14,6 +14,7 @@ class ShardsTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.enterContext(redirect_stdout(StringIO()))
+        self.enterContext(patch.object(shards, "SITE", shards.ROOT/"configs/site.example.json"))
         self.root = Path(tmp.name).resolve()
         self.tasks = shards.TASKS.read_text().splitlines()
 

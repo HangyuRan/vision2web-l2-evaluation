@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -435,6 +436,9 @@ def preflight(env: dict[str, str], tasks: list[str], task: str, output: Path):
             # Newly created private storage contains files owned by mapped subuids.
             subprocess.run([str(PORTABLE / 'bin/docker'), 'unshare', 'rm', '-rf', '--', str(store)],
                            check=True, env=runtime, timeout=180)
+            # Podman may recreate an empty runroot on leaving its user namespace.
+            if store.exists():
+                shutil.rmtree(store)
 
 
 if __name__ == '__main__':

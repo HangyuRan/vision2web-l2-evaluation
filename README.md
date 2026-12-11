@@ -1,0 +1,21 @@
+# Vision2Web Level 2 evaluation
+
+Run all 66 frontend tasks with the native Vision2Web Claude Code Actor and the Qwen3.8-27B model. The repository holds the runner and frozen task list. The site file points to the shared data, model, Python environments, key file and ARM64 image archive. Logs, results, the writable H dependency cache and harness snapshots live under the configured storage root.
+
+On Isambard, copy `configs/site.example.json` to `configs/site.local.json` and adjust asset paths as needed. The local configuration is gitignored. The supplied settings request one four-GH200 node per shard on `workq` for `02:30:00`. Each GPU serves one BF16 replica with two Actor slots. The Actor uses high reasoning effort (mapped to xhigh), a 200,000-token context, a 64,000-token output limit and 7,200 seconds per task.
+
+```sh
+./l2 preflight no-h --task en_wuzhen
+./l2 submit no-h
+./l2 status no-h
+./l2 collect no-h
+./l2 evaluate no-h
+```
+
+Preflight checks the manifest, assets and the contents of a real CPU Podman container. The Actor receives the upstream frontend prompt, the project's prompt.txt, prototypes and optional resources. The workflow stays in the dataset for the evaluator. The baseline sets `V2W_NO_CUSTOM_H=1`. To use a custom harness, choose a different mode name and pass `--h /path/to/H` to preflight and submit. The required entries are `orchestrator.md` and `capabilities/`. The wrapper also mounts optional `settings.json` and `hooks/` read-only. Submission snapshots the harness under the mode's run directory.
+
+Submit queues eight 8-task jobs and one 2-task job and returns. A subsequent submit skips queued and completed shards. Each shard owns its task list, job ID, logs, scheduler state, attempts and report under `runs/<mode>/shards/shard-NN/`. Podman stores use node-local vfs. Once every task has a terminal outcome, collect publishes the unified inference directory using hard links. A timeout can still deliver a usable start.sh.
+
+Evaluation uses the models and endpoints in `judge.visual` and `judge.functional`. Supply `V2W_VISUAL_API_KEY` and `V2W_FUNCTIONAL_API_KEY` in the environment when scoring. Read `runs/<mode>/evaluation/summary.json` for completion, denominators and scores. VS averages 388 prototype scores and FS averages 495 functional case scores. Both contribute equally to Level 2. API or execution errors are reported separately. Use `./l2 evaluate <mode> --retry-errors` after resolving those errors.
+
+Run the tests with the site's benchmark Python or Python 3.11 using `python -m unittest discover -s tests -v`.

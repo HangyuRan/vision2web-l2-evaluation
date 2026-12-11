@@ -1,0 +1,35 @@
+{
+  "storage_root": "/scratch/u6aef/hangyuran.u6aef/vision2web-l2-work",
+  "paths": {
+    "datasets": "/scratch/u6aef/hangyuran.u6aef/vision2web-transfer-20261128/payload/home/Vision2Web/datasets",
+    "model": "/scratch/u6aef/hangyuran.u6aef/vision2web-transfer-20261128/payload/projects/vision2web/models/Qwen3.8-27B",
+    "benchmark_python": "/scratch/u6aef/hangyuran.u6aef/webuniverse-h0-round1/runtime/benchmark/bin/python",
+    "vllm_python": "/scratch/u6aef/hangyuran.u6aef/webuniverse-h0-round1/runtime/vllm/venv/bin/python",
+    "local_key": "/scratch/u6aef/hangyuran.u6aef/webuniverse-h0-round1/runtime/model.key",
+    "image_archive": "/scratch/u6aef/hangyuran.u6aef/vision2web-transfer-20261128/payload/home/Vision2Web/downloads/vision2web-sandbox-arm64.tar",
+    "pip_cache": "/scratch/u6aef/hangyuran.u6aef/vision2web-l2-work/h-pip-cache"
+  },
+  "container": {
+    "engine": "podman",
+    "binary": "/usr/bin/podman",
+    "image": "localhost/vision2web-sandbox:arm64",
+    "actor_host": "10.0.2.2"
+  },
+  "slurm": {
+    "partition": "workq",
+    "account": "brics.u6aef",
+    "qos": "",
+    "cpus": 288,
+    "memory": "0"
+  },
+  "judge": {
+    "visual": {
+      "model": "gemini-3-pro-preview",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/"
+    },
+    "functional": {
+      "model": "claude-sonnet-4-5-20250929",
+      "base_url": "https://api.anthropic.com"
+    }
+  }
+}

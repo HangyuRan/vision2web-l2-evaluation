@@ -1,0 +1,59 @@
+#!/usr/bin/env python3.11
+"""Run the 66 Vision2Web Level 2 frontend tasks."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from shards import ACTOR, PORTABLE, SITE, TASKS, Run, clean_env, collect, status, submit
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='action', required=True)
+    for action in ('preflight','submit','status','collect','evaluate'):
+        p = sub.add_parser(action)
+        p.add_argument('mode')
+        if action in ('submit','preflight'):
+            p.add_argument('--h',type=Path)
+        if action == 'preflight':
+            p.add_argument('--task',default='en_wuzhen')
+        if action == 'evaluate':
+            p.add_argument('--retry-errors',action='store_true')
+    args = parser.parse_args()
+    run = Run(args.mode,getattr(args,'h',None))
+    if args.action == 'status':
+        return status(run)
+    if args.action == 'collect':
+        return collect(run)
+    output = run.base/'inference'
+    env = run.env(TASKS,output,run.selected_h() if args.action != 'evaluate' else None)
+    if args.action == 'submit':
+        from preflight import validate
+        validate(env, run.tasks)
+        return submit(run)
+    scoring = args.action == 'evaluate'
+    env = {**clean_env(scoring),**env}
+    env.update(PATH=str(PORTABLE/'bin')+os.pathsep+env['PATH'],PYTHONPATH=str(ACTOR))
+    if not scoring:
+        from preflight import preflight
+        if 'V2W_JOB_PODMAN_DIR' in os.environ:
+            env['V2W_JOB_PODMAN_DIR'] = os.environ['V2W_JOB_PODMAN_DIR']
+        return preflight(env,run.tasks,args.task,run.base/'cpu-preflight'/args.task)
+    if not (output/'report.json').is_file():
+        raise ValueError('Collect all nine shards before evaluation.')
+    store = Path(os.environ.get('SLURM_TMPDIR') or '/tmp')/f'vision2web-l2-eval-{os.getuid()}'
+    env.update(V2W_PODMAN_ROOT=str(store/'storage'),V2W_PODMAN_RUNROOT=str(store/'run'))
+    cmd = [ACTOR/'local_qwen38/level2/evaluation/evaluate.py', '--site',SITE,
+           '--input',output,'--output',run.base/'evaluation','--datasets',run.paths['datasets'],'--tasks',TASKS]
+    if args.retry_errors:
+        cmd.append('--retry-errors')
+    subprocess.run([run.paths['benchmark_python'],*cmd],env=env,check=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

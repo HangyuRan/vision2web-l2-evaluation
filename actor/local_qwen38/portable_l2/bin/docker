@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Docker CLI used by the upstream harness, with durable task bind mounts.
+set -euo pipefail
+engine="${V2W_CONTAINER_ENGINE:-docker}"
+case "$engine" in docker|podman) ;; *) echo 'V2W_CONTAINER_ENGINE must be docker or podman' >&2; exit 2;; esac
+: "${V2W_CONTAINER_BIN:?Set V2W_CONTAINER_BIN to the absolute path of the real docker/podman executable}"
+[[ "$V2W_CONTAINER_BIN" == /* && -x "$V2W_CONTAINER_BIN" ]] || { echo 'Invalid V2W_CONTAINER_BIN' >&2; exit 2; }
+[[ "$(readlink -f "$V2W_CONTAINER_BIN")" != "$(readlink -f "$0")" ]] || { echo 'Container wrapper cannot invoke itself' >&2; exit 2; }
+
+if [[ "${1:-}" == create ]]; then
+  shift
+  args=()
+  while (($#)); do
+    case "$1" in
+      --memory|--memory-swap)
+        (($# >= 2)) || { echo 'Missing memory argument' >&2; exit 2; }
+        if [[ "$engine" == docker ]]; then args+=("$1" "$2"); fi
+        shift 2;;
+      --memory=*|--memory-swap=*)
+        if [[ "$engine" == docker ]]; then args+=("$1"); fi
+        shift;;
+      --name)
+        (($# >= 2)) || { echo 'Missing container name' >&2; exit 2; }
+        name="$2"
+        if [[ -n "${V2W_CONTAINER_SUFFIX:-}" && "$name" != *-"$V2W_CONTAINER_SUFFIX" ]]; then name+="-$V2W_CONTAINER_SUFFIX"; fi
+        args+=(--name "$name"); shift 2;;
+      *) args+=("$1"); shift;;
+    esac
+  done
+  extra=()
+  if [[ "$engine" == docker ]]; then
+    extra+=(--add-host host.docker.internal:host-gateway)
+  else
+    extra+=(--network slirp4netns:allow_host_loopback=true)
+  fi
+  if [[ -n "${V2W_BIND_WORKSPACE:-}" ]]; then
+    extra+=(--volume "$V2W_BIND_WORKSPACE:/workspace:rw")
+  fi
+  if [[ -n "${V2W_BIND_TRACE:-}" ]]; then extra+=(--volume "$V2W_BIND_TRACE:/root/.claude/projects:rw"); fi
+  if [[ -n "${V2W_STREAM_LOG_DIR:-}" ]]; then
+    extra+=(--volume "$V2W_STREAM_LOG_DIR/tmp:/tmp:rw")
+    if [[ -n "${V2W_H0_DIR:-}" ]]; then
+      h_root="$(realpath -e -- "$V2W_H0_DIR")"
+      h_source() {
+        local resolved
+        if ! resolved="$(realpath -e -- "$1")" || [[ "$resolved" != "$h_root/"* ]]; then
+          echo "H mount source must resolve inside H: $1" >&2
+          return 2
+        fi
+        printf '%s\n' "$resolved"
+      }
+      orchestrator="$V2W_H0_DIR/orchestrator.md"
+      skills="$V2W_H0_DIR/capabilities"
+      if [[ -f "$V2W_H0_DIR/CLAUDE.md" && ! -f "$orchestrator" ]]; then
+        orchestrator="$V2W_H0_DIR/CLAUDE.md"
+        skills="$V2W_H0_DIR/skills"
+      fi
+      [[ -f "$orchestrator" && -d "$skills" ]] || { echo "Incomplete H at $V2W_H0_DIR" >&2; exit 2; }
+      orchestrator="$(h_source "$orchestrator")"
+      skills="$(h_source "$skills")"
+      extra+=(--volume "$orchestrator:/workspace/CLAUDE.md:ro"
+              --volume "$skills:/workspace/.claude/skills:ro")
+      settings="$V2W_H0_DIR/settings.json"
+      if [[ -e "$settings" || -L "$settings" ]]; then
+        settings="$(h_source "$settings")"
+        [[ -f "$settings" ]] || { echo 'H/settings.json must be a file' >&2; exit 2; }
+        extra+=(--volume "$settings:/root/.claude/settings.json:ro")
+      fi
+      hooks="$V2W_H0_DIR/hooks"
+      if [[ -e "$hooks" || -L "$hooks" ]]; then
+        hooks="$(h_source "$hooks")"
+        [[ -d "$hooks" ]] || { echo 'H/hooks must be a directory' >&2; exit 2; }
+        while IFS= read -r -d '' link; do
+          target="$(realpath -e -- "$link")"
+          if [[ "$(readlink -- "$link")" == /* || "$target" != "$hooks/"* ]]; then
+            echo "Hook symlink must stay inside the mounted hooks directory: $link" >&2
+            exit 2
+          fi
+        done < <(find "$hooks" -type l -print0)
+        extra+=(--volume "$hooks:/workspace/.claude/hooks:ro")
+      fi
+    else
+      extra+=(--env V2W_NO_CUSTOM_H=1)
+    fi
+    if [[ -n "${V2W_H_PIP_CACHE:-}" ]]; then
+      mkdir -p "$V2W_H_PIP_CACHE"
+      extra+=(--volume "$V2W_H_PIP_CACHE:/var/cache/v2w-h-pip:rw")
+    fi
+  fi
+  set -- create "${extra[@]}" "${args[@]}"
+fi
+
+if [[ "$engine" == podman ]]; then
+  # Slurm owns the outer memory cgroup. Podman's nested memory flags are removed
+  # above, while the allocation's own memory limit remains in force.
+  # Rootless overlay on an HPC shared home often fails (NFS/Lustre xattrs).
+  # A different compute node imports the prebuilt image archive into local vfs.
+  opts=(--root "${V2W_PODMAN_ROOT:-${TMPDIR:-/tmp}/v2w-podman-$(id -u)}"
+        --runroot "${V2W_PODMAN_RUNROOT:-${TMPDIR:-/tmp}/v2w-podman-run-$(id -u)}"
+        --storage-driver "${V2W_PODMAN_STORAGE_DRIVER:-vfs}")
+  exec "$V2W_CONTAINER_BIN" "${opts[@]}" "$@"
+fi
+exec "$V2W_CONTAINER_BIN" "$@"

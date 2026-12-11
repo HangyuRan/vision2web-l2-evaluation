@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "H Claude Code hook settings",
+  "type": "object",
+  "required": ["hooks"],
+  "additionalProperties": false,
+  "properties": {
+    "hooks": {
+      "type": "object",
+      "propertyNames": {"enum": ["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"]},
+      "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/matcher"}}
+    }
+  },
+  "$defs": {
+    "matcher": {
+      "type": "object",
+      "required": ["hooks"],
+      "additionalProperties": false,
+      "properties": {
+        "matcher": {"type": "string"},
+        "hooks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/command"}}
+      }
+    },
+    "command": {
+      "type": "object",
+      "required": ["type", "command", "timeout"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "command"},
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Invoke a literal /workspace/.claude/hooks/<file> or /workspace/.claude/skills/<cap>/<file>, directly or via a script interpreter, followed by optional literal arguments. The validator checks mounted paths against the H snapshot."
+        },
+        "timeout": {"type": "integer", "minimum": 1, "maximum": 60}
+      }
+    }
+  }
+}

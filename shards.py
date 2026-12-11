@@ -94,7 +94,7 @@ def clean_env(scoring=False):
     env = {k:v for k,v in os.environ.items() if not k.startswith('V2W_')
            and not k.endswith(('_API_KEY', '_AUTH_TOKEN')) and k not in ('HF_TOKEN','HUGGING_FACE_HUB_TOKEN')}
     if scoring:
-        for k in ('V2W_VISUAL_API_KEY', 'V2W_FUNCTIONAL_API_KEY'):
+        for k in ('OPENAI_API_KEY', 'V2W_OPENAI_API_KEY'):
             if k in os.environ:
                 env[k] = os.environ[k]
     return env

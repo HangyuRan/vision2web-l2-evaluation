@@ -7,7 +7,8 @@
     "vllm_python": "/scratch/u6aef/hangyuran.u6aef/webuniverse-h0-round1/runtime/vllm/venv/bin/python",
     "local_key": "/scratch/u6aef/hangyuran.u6aef/webuniverse-h0-round1/runtime/model.key",
     "image_archive": "/scratch/u6aef/hangyuran.u6aef/vision2web-transfer-20261128/payload/home/Vision2Web/downloads/vision2web-sandbox-arm64.tar",
-    "pip_cache": "/scratch/u6aef/hangyuran.u6aef/vision2web-l2-work/h-pip-cache"
+    "pip_cache": "/scratch/u6aef/hangyuran.u6aef/vision2web-l2-work/h-pip-cache",
+    "litellm_python": "venvs/litellm/bin/python"
   },
   "container": {
     "engine": "podman",
@@ -24,12 +25,21 @@
   },
   "judge": {
     "visual": {
-      "model": "gemini-3-pro-preview",
-      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/"
+      "model": "gpt-6-luna",
+      "api_style": "responses",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning_effort": "low",
+      "max_output_tokens": 16384,
+      "image_detail": "auto"
     },
     "functional": {
-      "model": "claude-sonnet-4-5-20250929",
-      "base_url": "https://api.anthropic.com"
-    }
+      "model": "gpt-6.1-terra",
+      "transport": "litellm_responses",
+      "base_url": "https://api.openai.com/v1",
+      "reasoning_effort": "low",
+      "max_output_tokens": 16384,
+      "workflow_timeout_seconds": 900
+    },
+    "workers": 4
   }
 }

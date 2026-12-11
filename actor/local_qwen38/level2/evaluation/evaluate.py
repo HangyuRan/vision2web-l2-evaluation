@@ -9,11 +9,12 @@ import logging
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 ACTOR = HERE.parents[2]
 ROOT = ACTOR.parent
 sys.path[:0] = [str(ACTOR), str(HERE.parent)]
+from proxy import managed_proxy, openai_key
 from scheduler import TERMINAL, atomic_json
 from vision2web.core.dataset import DatasetManager
 
@@ -142,10 +144,25 @@ def judge_settings(site, required):
         if (endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.username is not None
                 or endpoint.password is not None or endpoint.query or endpoint.fragment or not src["model"].strip()):
             raise ValueError(f"Set judge.{role}.model and a credential-free HTTP(S) base_url")
-        variable = f"V2W_{role.upper()}_API_KEY"
-        if required and not os.environ.get(variable, "").strip():
-            raise ValueError(f"Set {variable} for the configured {role} judge")
-        settings[role] = {"model": src["model"], "base_url": src["base_url"]}
+        if role == "visual":
+            if src.get("api_style") != "responses" or src.get("image_detail") not in ("auto", "low", "high"):
+                raise ValueError("Invalid visual Responses settings")
+            fields = ("api_style", "image_detail")
+        else:
+            if src.get("transport") != "litellm_responses":
+                raise ValueError("Invalid functional transport")
+            if type(src.get("workflow_timeout_seconds")) is not int or src["workflow_timeout_seconds"] < 1:
+                raise ValueError("Invalid workflow timeout")
+            fields = ("transport", "workflow_timeout_seconds")
+        if type(src.get("max_output_tokens")) is not int or src["max_output_tokens"] < 1:
+            raise ValueError(f"Invalid {role} token budget")
+        if src.get("reasoning_effort") not in ("low", "medium", "high"):
+            raise ValueError(f"Invalid {role} reasoning effort")
+        settings[role] = {k: src[k] for k in ("model", "base_url", "reasoning_effort", "max_output_tokens", *fields)}
+    if type(site["judge"].get("workers")) is not int or site["judge"]["workers"] < 1:
+        raise ValueError("judge.workers must be a positive integer")
+    if required:
+        openai_key()
     return settings
 
 
@@ -196,7 +213,27 @@ def prepare_image(site, site_path):
     return info["Id"]
 
 
-async def run_projects(source, output, projects, targets, state, judges, site, datasets, retry):
+def copy_workspace(original, workspace):
+    reserved = {"evaluation_result.json", "test_results", "_functional_logs"}
+
+    def ignore_results(path, entries):
+        return reserved.intersection(entries) if Path(path) == original else set()
+
+    shutil.copytree(original, workspace, symlinks=True, ignore=ignore_results)
+
+
+async def run_projects(source, output, projects, targets, state, judges, site, datasets, retry, proxy):
+    # Each worker owns its sandbox, HTTP client and current workflow error state.
+    count = min(site["judge"]["workers"], len(projects))
+    queue = iter(projects)
+    async with asyncio.TaskGroup() as group:
+        workers = [group.create_task(run_worker(source, output, queue, targets, state, judges,
+                                                site, datasets, retry, proxy)) for _ in range(count)]
+    by_name = {row["project"]: row for worker in workers for row in worker.result()}
+    return [by_name[project.name] for project in projects]
+
+
+async def run_worker(source, output, projects, targets, state, judges, site, datasets, retry, proxy):
     from runtime import make_engine
 
     engine = None
@@ -216,7 +253,7 @@ async def run_projects(source, output, projects, targets, state, judges, site, d
                 record = {"status": "no_artifact"}
             elif action:
                 if engine is None:
-                    engine = make_engine(datasets, output, site["container"]["image"], judges)
+                    engine = make_engine(datasets, output, site["container"]["image"], judges, proxy)
                 if action == "visual":
                     images = workspace / "test_results/prototypes"
                     for proto in row["visual_judge_errors"]:
@@ -230,10 +267,7 @@ async def run_projects(source, output, projects, targets, state, judges, site, d
                         archived = output / "_control/prior-attempts" / f"{name}-{time.time_ns()}"
                         archived.parent.mkdir(parents=True, exist_ok=True)
                         workspace.rename(archived)
-                    original = source / RELATIVE / name
-                    reserved = {"evaluation_result.json", "test_results", "_functional_logs"}
-                    shutil.copytree(original, workspace, symlinks=True,
-                                    ignore=lambda path, entries: reserved.intersection(entries) if Path(path) == original else set())
+                    await asyncio.to_thread(copy_workspace, source / RELATIVE / name, workspace)
                     engine.functional_tester.errors.clear()
                     result = await engine.evaluate_single_project(
                         dict(name=name, task_type="frontend", framework="claude_code", model=RELATIVE.name,
@@ -303,14 +337,22 @@ def main(argv=None):
         atomic_json(path, manifest)
         # Upstream logs can include provider response bodies or arbitrary Claude output.
         logging.disable(logging.CRITICAL)
-        rows = asyncio.run(run_projects(source, output, projects, targets, state, judges, site,
-                                        args.datasets, args.retry_errors))
+        storage = args.site.parent / site["storage_root"]
+        proxy = managed_proxy(storage / site["paths"]["litellm_python"], judges["functional"],
+                              site["container"]["actor_host"]) if has_artifacts else nullcontext()
+        with proxy as connection:
+            rows = asyncio.run(run_projects(source, output, projects, targets, state, judges, site,
+                                            args.datasets, args.retry_errors, connection))
         report = save_report(output, rows, judges)
         print(json.dumps({k: v for k, v in report.items() if k != "projects"}, indent=2))
         return 0 if report["complete"] else 2
 
 
 if __name__ == "__main__":
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
     try:
         raise SystemExit(main())
     except (FileNotFoundError, ValueError) as exc:

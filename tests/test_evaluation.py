@@ -1,7 +1,11 @@
+import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +22,19 @@ class EvaluationTests(unittest.TestCase):
     def write(self, path, obj):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(obj))
+
+    def test_workspace_preserves_site_symlinks_and_excludes_prior_results(self):
+        source = self.tmp / "source"
+        self.write(source / "app/script", {})
+        (source / "app/bin").symlink_to("script")
+        self.write(source / "test_results/workflow_0/result.json", {"result": "Pass"})
+        self.write(source / "evaluation_result.json", {})
+        self.write(source / "app/test_results/sample", {})
+        workspace = self.tmp / "work"
+        ev.copy_workspace(source, workspace)
+        self.assertEqual((workspace / "app/bin").readlink(), Path("script"))
+        self.assertTrue((workspace / "app/test_results/sample").is_file())
+        self.assertEqual(set(workspace.iterdir()), {workspace / "app"})
 
     def test_missing_artifact_denominator_and_component_means(self):
         targets = {"a": (["one", "two"], ["workflow_0/test_case_0"]),
@@ -91,6 +108,96 @@ class JudgeExecutionTests(unittest.TestCase):
         self.assertEqual(functional_error(0, '{"is_error":true,"result":"API Error: 429"}', ''), 'functional_api_error')
         self.assertEqual(functional_error(127, '', 'executable not found'), 'functional_execution_error')
         self.assertEqual(functional_error(1, "API Error: 403", ""), "functional_api_error")
+
+
+class ResponsesJudgeTests(unittest.TestCase):
+    def setUp(self):
+        self.site = ev.read_json(ROOT / "configs/site.example.json")
+
+    def test_single_key_aliases_and_actor_isolation(self):
+        from proxy import openai_key
+        from shards import clean_env
+
+        for name in ("OPENAI_API_KEY", "V2W_OPENAI_API_KEY"):
+            with self.subTest(name=name), patch.dict(os.environ, {name: "fixture-secret"}, clear=True):
+                self.assertNotIn(name, clean_env())
+                self.assertEqual(clean_env(scoring=True)[name], openai_key())
+                self.assertNotIn("fixture-secret", json.dumps(ev.judge_settings(self.site, True)))
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                ev.judge_settings(self.site, True)
+            ev.judge_settings(self.site, False)
+
+    def test_visual_responses_payload_and_incomplete_response(self):
+        from openai_adapter import ResponsesAdapter
+        visual = self.site["judge"]["visual"]
+        client = AsyncMock()
+        adapter = ResponsesAdapter(client, visual)
+        completed = SimpleNamespace(status="completed", output_text='[{"score":1}]')
+        client.responses.create.return_value = completed
+        parts = [{"type": "text", "text": "compare"},
+                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,/9j/fixture"}},
+                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORfixture"}}]
+        kwargs = dict(model=visual["model"], messages=[{"role": "user", "content": parts}], max_tokens=64000)
+        result = asyncio.run(adapter.create(**kwargs))
+        self.assertEqual(result.choices[0].message.content, completed.output_text)
+        client.responses.create.assert_awaited_once_with(
+            model="gpt-6-luna", input=[{"role": "user", "content": [
+                {"type": "input_text", "text": "compare"},
+                {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/fixture", "detail": "auto"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORfixture", "detail": "auto"}]}],
+            max_output_tokens=16384, reasoning={"effort": "low"}, store=False)
+        completed.status = "incomplete"
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            asyncio.run(adapter.create(**kwargs))
+
+    def test_proxy_credentials_and_cleanup_on_evaluation_error(self):
+        from proxy import managed_proxy
+        functional = self.site["judge"]["functional"]
+        process = Mock()
+        process.poll.return_value = None
+        with (patch.dict(os.environ, {"OPENAI_API_KEY": "provider-fixture"}, clear=True),
+              patch("proxy.subprocess.Popen", return_value=process) as start,
+              patch("proxy.build_opener") as opener):
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = b'{"data":[{"id":"gpt-6.1-terra"}]}'
+            with self.assertRaisesRegex(RuntimeError, "evaluation failed"):
+                with managed_proxy("python", functional, "10.0.2.2") as (url, token):
+                    self.assertTrue(url.startswith("http://10.0.2.2:"))
+                    self.assertNotEqual(token, "provider-fixture")
+                    env = start.call_args.kwargs["env"]
+                    self.assertEqual(env["LITELLM_MASTER_KEY"], token)
+                    config = Path(env["CONFIG_FILE_PATH"])
+                    for secret in ("provider-fixture", token):
+                        self.assertNotIn(secret, config.read_text())
+                        self.assertNotIn(secret, str(start.call_args.args))
+                    params = json.loads(config.read_text())["model_list"][0]["litellm_params"]
+                    self.assertEqual(params["model"], "openai/responses/gpt-6.1-terra")
+                    self.assertEqual(params["extra_body"], {"reasoning": {"effort": "low"}, "max_output_tokens": 16384})
+                    raise RuntimeError("evaluation failed")
+            self.assertFalse(config.exists())
+            process.terminate.assert_called_once()
+            process.wait.assert_called_once()
+
+    def test_workers_bound_concurrency_and_preserve_report_order(self):
+        projects = [SimpleNamespace(name=str(i)) for i in range(7)]
+        active = peak = 0
+
+        async def worker(source, output, pending, *args):
+            nonlocal active, peak
+            rows = []
+            for project in pending:
+                active += 1
+                peak = max(active, peak)
+                await asyncio.sleep(0)
+                rows.append({"project": project.name})
+                active -= 1
+            return rows
+
+        with patch.object(ev, "run_worker", side_effect=worker):
+            rows = asyncio.run(ev.run_projects(None, None, projects, {}, {}, {}, self.site, None, False, None))
+        self.assertEqual(peak, 4)
+        self.assertEqual([row["project"] for row in rows], [project.name for project in projects])
 
 
 if __name__ == "__main__":

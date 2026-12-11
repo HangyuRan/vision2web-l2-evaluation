@@ -2,7 +2,8 @@
 import asyncio
 import json
 import os
-from urllib.parse import urlsplit
+from openai_adapter import ResponsesAdapter
+from proxy import openai_key
 
 
 def functional_error(returncode, stdout, stderr):
@@ -22,7 +23,7 @@ def functional_error(returncode, stdout, stderr):
     return "functional_execution_error"
 
 
-def make_engine(datasets, output, image, judges):
+def make_engine(datasets, output, image, judges, proxy):
     from vision2web.core.config import Config
     from vision2web.core.sandbox import SandboxManager
     from vision2web.core.utils import build_claude_code_env
@@ -52,7 +53,7 @@ def make_engine(datasets, output, image, judges):
                     raise RuntimeError("Deployment check could not execute in the sandbox")
             return ready
 
-    class RecordedTester(FunctionalTester):
+    class RecordedFunctionalTester(FunctionalTester):
         async def run_workflow(self, **kwargs):
             index = str(kwargs["workflow_idx"])
             self.current_workflow = index
@@ -64,9 +65,10 @@ def make_engine(datasets, output, image, judges):
 
         async def _invoke_claude(self, prompt, container_id):
             # Inherit values by name in docker exec so credentials never appear in argv/logs.
-            values = build_claude_code_env(self.base_url, self.api_key, self.model)
-            if urlsplit(self.base_url).hostname == "api.anthropic.com":
-                values["ANTHROPIC_API_KEY"] = values.pop("ANTHROPIC_AUTH_TOKEN")
+            values = build_claude_code_env(self.base_url, self.api_key, self.model,
+                                           reasoning_effort=functional["reasoning_effort"],
+                                           max_output_tokens=functional["max_output_tokens"])
+            values["DISABLE_NON_ESSENTIAL_MODEL_CALLS"] = "1"
             flags = [arg for name in values for arg in ("-e", name)]
             proc = await asyncio.create_subprocess_exec(
                 "docker", "exec", "-w", "/workspace", *flags, container_id,
@@ -74,7 +76,7 @@ def make_engine(datasets, output, image, judges):
                 "--output-format", "json", "-p", prompt, env={**os.environ, **{k: str(v) for k, v in values.items()}},
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=900)
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=functional["workflow_timeout_seconds"])
             except asyncio.TimeoutError:
                 self.errors[self.current_workflow] = "functional_timeout"
                 # Terminate the session inside the container before the next workflow starts.
@@ -99,18 +101,19 @@ def make_engine(datasets, output, image, judges):
     config.datasets_dir = datasets
     config.results_dir = output
     config.sandbox.image = image
+    functional = judges["functional"]
     options = config.evaluation
-    options.api_key = os.environ["V2W_VISUAL_API_KEY"].strip()
+    options.api_key = openai_key()
     options.base_url = judges["visual"]["base_url"]
     options.visual_model = judges["visual"]["model"]
-    options.functional_api_key = os.environ["V2W_FUNCTIONAL_API_KEY"].strip()
-    options.functional_base_url = judges["functional"]["base_url"]
+    options.functional_base_url, options.functional_api_key = proxy
     options.functional_model = judges["functional"]["model"]
 
     engine = CheckedEngine(config)
     engine.sandbox_manager = CheckedSandbox(image, config.sandbox.workspace_dir, config.sandbox.user)
-    engine.functional_tester = RecordedTester(model=options.functional_model, api_key=options.functional_api_key,
-                                             base_url=options.functional_base_url, window_width=options.window_width,
-                                             window_height=options.window_height)
+    engine.functional_tester = RecordedFunctionalTester(
+        model=options.functional_model, api_key=options.functional_api_key, base_url=options.functional_base_url,
+        window_width=options.window_width, window_height=options.window_height)
     engine.functional_tester.errors = {}
+    engine.visual_scorer.client = ResponsesAdapter(engine.visual_scorer.client, judges["visual"])
     return engine

@@ -44,12 +44,14 @@ def main():
     if not (output/'report.json').is_file():
         raise ValueError('Collect all nine shards before evaluation.')
     store = Path(os.environ.get('SLURM_TMPDIR') or '/tmp')/f'vision2web-l2-eval-{os.getuid()}'
-    env.update(V2W_PODMAN_ROOT=str(store/'storage'),V2W_PODMAN_RUNROOT=str(store/'run'))
+    env.update(V2W_PODMAN_ROOT=str(store/'storage'),V2W_PODMAN_RUNROOT=str(store/'run'),
+               V2W_CONTAINER_SUFFIX=f'eval-{run.mode}')
     cmd = [ACTOR/'local_qwen38/level2/evaluation/evaluate.py', '--site',SITE,
            '--input',output,'--output',run.base/'evaluation','--datasets',run.paths['datasets'],'--tasks',TASKS]
     if args.retry_errors:
         cmd.append('--retry-errors')
-    subprocess.run([run.paths['benchmark_python'],*cmd],env=env,check=True)
+    python = run.paths['benchmark_python']
+    os.execve(python, [python, *cmd], env)
 
 
 if __name__ == '__main__':

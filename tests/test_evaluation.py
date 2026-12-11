@@ -36,6 +36,36 @@ class EvaluationTests(unittest.TestCase):
         self.assertTrue((workspace / "app/test_results/sample").is_file())
         self.assertEqual(set(workspace.iterdir()), {workspace / "app"})
 
+    def test_legacy_deployment_and_success_records_rerun_once_on_fresh_inputs(self):
+        source, output = self.tmp / "inference", self.tmp / "evaluation"
+        projects = [SimpleNamespace(name=name) for name in ("old-deploy", "old-success")]
+        targets = {p.name: ([], []) for p in projects}
+        state = {p.name: {"status": "success"} for p in projects}
+        for project, old in zip(projects, ("deployment_failed", "success")):
+            artifact = source / ev.RELATIVE / project.name
+            (artifact / "prototypes").mkdir(parents=True)
+            (artifact / "start.sh").touch()
+            self.write(output / "_control/projects" / (project.name + ".json"), {"status": old})
+            self.write(output / ev.RELATIVE / project.name / "evaluation_result.json", {"status": old})
+
+        async def check(inputs, project):
+            self.assertEqual(inputs["workspace"], source / ev.RELATIVE / project.name)
+            self.assertEqual(inputs["output_workspace"], output / ev.RELATIVE / project.name)
+            self.assertEqual(list(inputs["output_workspace"].iterdir()), [])
+            return {"status": "success"}
+
+        engine = Mock()
+        engine.evaluate_single_project = AsyncMock(side_effect=check)
+        engine.functional_tester.errors = {}
+        engine.visual_scorer.client.close = AsyncMock()
+        with patch("runtime.make_engine", return_value=engine):
+            for _ in range(2):
+                rows = asyncio.run(ev.run_worker(source, output, iter(projects), targets, state, {},
+                                                 {"container": {"image": "test"}}, None, False, None))
+                self.assertEqual([r["evaluation_status"] for r in rows], ["success", "success"])
+        self.assertEqual(engine.evaluate_single_project.await_count, 2)
+        self.assertEqual(len(list((output / "_control/prior-attempts").iterdir())), 2)
+
     def test_missing_artifact_denominator_and_component_means(self):
         targets = {"a": (["one", "two"], ["workflow_0/test_case_0"]),
                    "b": (["absent"], ["workflow_0/test_case_0", "workflow_0/test_case_1"])}
@@ -101,11 +131,33 @@ class EvaluationTests(unittest.TestCase):
 
 
 class JudgeExecutionTests(unittest.TestCase):
+    def test_sandbox_leaf_reports_denials_even_with_unlimited_local_pids(self):
+        from runtime import pid_denials
+        leaf = "/sys/fs/cgroup/user.slice/user-42.slice/container"
+        files = {
+            "/proc/123/cgroup": "0::/user.slice/user-42.slice/container",
+            leaf + "/pids.events": "max 23",
+            leaf + "/pids.max": "max",
+        }
+        with (patch.object(Path, "read_text", lambda p: files[str(p)]),
+              patch.object(Path, "is_file", lambda p: str(p) in files)):
+            self.assertEqual(pid_denials(123), {leaf: 23})
+
+    def test_evaluation_affinity_is_applied_to_the_command_inside_the_sandbox(self):
+        from vision2web.core.utils import evaluation_command
+        with patch.dict(os.environ, {"V2W_EVAL_CPU_LIST": "4,5,6,7"}):
+            self.assertEqual(evaluation_command("bash", "-c", "bash start.sh"),
+                             ["taskset", "-c", "4,5,6,7", "bash", "-c", "bash start.sh"])
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(evaluation_command("claude", "--print"), ["claude", "--print"])
+
     def test_functional_api_and_cli_errors_remain_distinct(self):
         from runtime import functional_error
         self.assertIsNone(functional_error(0, '{"is_error":false}', ''))
         self.assertEqual(functional_error(1, '{"is_error":true,"api_error_status":401}', ''), 'functional_api_error')
         self.assertEqual(functional_error(0, '{"is_error":true,"result":"API Error: 429"}', ''), 'functional_api_error')
+        self.assertEqual(functional_error(0, "", ""), "functional_execution_error")
+        self.assertEqual(functional_error(0, "API Error: 403", ""), "functional_api_error")
         self.assertEqual(functional_error(127, '', 'executable not found'), 'functional_execution_error')
         self.assertEqual(functional_error(1, "API Error: 403", ""), "functional_api_error")
 
@@ -180,6 +232,7 @@ class ResponsesJudgeTests(unittest.TestCase):
             process.wait.assert_called_once()
 
     def test_workers_bound_concurrency_and_preserve_report_order(self):
+        self.site["judge"]["workers"] = 4
         projects = [SimpleNamespace(name=str(i)) for i in range(7)]
         active = peak = 0
 

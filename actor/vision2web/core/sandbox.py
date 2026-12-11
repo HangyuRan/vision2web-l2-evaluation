@@ -97,10 +97,13 @@ class SandboxManager:
             )
 
             if timeout:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=timeout
-                )
+                try:
+                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    if proc.returncode is None:
+                        proc.kill()
+                    await proc.communicate()
+                    raise
             else:
                 stdout, stderr = await proc.communicate()
 

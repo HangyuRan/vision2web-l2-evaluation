@@ -20,6 +20,8 @@ def main():
         if action == 'preflight':
             p.add_argument('--task',default='en_wuzhen')
         if action == 'evaluate':
+            p.add_argument('--project', choices=TASKS.read_text().splitlines(),
+                           help='Verify one project in a separate output directory')
             p.add_argument('--retry-errors',action='store_true')
     args = parser.parse_args()
     run = Run(args.mode,getattr(args,'h',None))
@@ -46,8 +48,18 @@ def main():
     store = Path(os.environ.get('SLURM_TMPDIR') or '/tmp')/f'vision2web-l2-eval-{os.getuid()}'
     env.update(V2W_PODMAN_ROOT=str(store/'storage'),V2W_PODMAN_RUNROOT=str(store/'run'),
                V2W_CONTAINER_SUFFIX=f'eval-{run.mode}')
+    # Podman, esbuild and browser runtimes size thread pools from the host.
+    # Share a small CPU set per worker on many-core login nodes.
+    available = sorted(os.sched_getaffinity(0))
+    worker_cpus = available[:4 * run.site['judge']['workers']]
+    os.sched_setaffinity(0, worker_cpus)
+    if run.site['container']['engine'] == 'podman':
+        env['V2W_EVAL_CPU_LIST'] = ','.join(map(str, worker_cpus))
+    destination = run.base/'verification'/args.project if args.project else run.base/'evaluation'
     cmd = [ACTOR/'local_qwen38/level2/evaluation/evaluate.py', '--site',SITE,
-           '--input',output,'--output',run.base/'evaluation','--datasets',run.paths['datasets'],'--tasks',TASKS]
+           '--input',output,'--output',destination,'--datasets',run.paths['datasets'],'--tasks',TASKS]
+    if args.project:
+        cmd.extend(['--project', args.project])
     if args.retry_errors:
         cmd.append('--retry-errors')
     python = run.paths['benchmark_python']

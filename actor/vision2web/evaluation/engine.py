@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 from vision2web.core.config import Config
+from vision2web.core.utils import evaluation_command
 from vision2web.core.logger import get_logger
 from vision2web.core.dataset import DatasetManager, Project
 from vision2web.core.sandbox import SandboxManager
@@ -154,7 +155,7 @@ class EvaluationEngine:
 
             await self._run_evaluation(
                 container_id=container_id,
-                workspace=workspace,
+                workspace=result_project.get('output_workspace', workspace),
                 dataset_project=dataset_project,
                 workflow_data=workflow_data,
                 result_project=result_project,
@@ -174,6 +175,7 @@ class EvaluationEngine:
                     self.logger.info("Container stopped.")
                 except Exception as e:
                     self.logger.warning(f"Failed to stop container: {e}")
+                    result.update(status="error", error=f"Sandbox cleanup failed: {e}")
 
         end_time = datetime.now()
         result['end_time'] = end_time.isoformat()
@@ -201,7 +203,7 @@ class EvaluationEngine:
             try:
                 check_cmd = [
                     "docker", "exec", container_id,
-                    "bash", "-c", f"curl -s http://localhost:{port}",
+                    "bash", "-c", f"curl --max-time 5 -s http://localhost:{port}",
                 ]
                 proc = await asyncio.create_subprocess_exec(
                     *check_cmd,
@@ -244,8 +246,8 @@ class EvaluationEngine:
         self.logger.info("Deploying project with start.sh in background...")
         deploy_cmd = [
             "docker", "exec", "-d", "-w", "/workspace",
-            container_id, "bash", "-c",
-            "bash start.sh > /tmp/deploy.log 2>&1",
+            container_id, *evaluation_command(
+                "bash", "-c", "bash start.sh > /tmp/deploy.log 2>&1; echo $? > /tmp/v2w-deploy.exit"),
         ]
         deploy_proc = await asyncio.create_subprocess_exec(
             *deploy_cmd,

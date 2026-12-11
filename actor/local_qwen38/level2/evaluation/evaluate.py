@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from contextlib import contextmanager, nullcontext
@@ -28,6 +29,8 @@ from vision2web.core.dataset import DatasetManager
 
 RELATIVE = Path("frontend/claude_code/Qwen3.8-27B")
 EXPECTED = (66, 388, 495)
+RUNTIME_VERSION = 2
+RESULT_ENTRIES = {"evaluation_result.json", "test_results", "_functional_logs"}
 
 
 def read_json(path):
@@ -214,12 +217,23 @@ def prepare_image(site, site_path):
 
 
 def copy_workspace(original, workspace):
-    reserved = {"evaluation_result.json", "test_results", "_functional_logs"}
-
     def ignore_results(path, entries):
-        return reserved.intersection(entries) if Path(path) == original else set()
+        return RESULT_ENTRIES.intersection(entries) if Path(path) == original else set()
 
     shutil.copytree(original, workspace, symlinks=True, ignore=ignore_results)
+
+
+@contextmanager
+def project_input(original, scratch):
+    # The sandbox copies its input into a private container. Most collected
+    # artifacts can be read directly without duplicating node_modules per retry.
+    if RESULT_ENTRIES.isdisjoint(p.name for p in original.iterdir()):
+        yield original
+        return
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        staged = Path(tmp) / original.name
+        copy_workspace(original, staged)
+        yield staged
 
 
 async def run_projects(source, output, projects, targets, state, judges, site, datasets, retry, proxy):
@@ -244,7 +258,7 @@ async def run_worker(source, output, projects, targets, state, judges, site, dat
             workspace = output / RELATIVE / name
             marker = output / "_control/projects" / f"{name}.json"
             record = result_json(marker)
-            if record:
+            if record and (record.get("runtime_version") == RUNTIME_VERSION or record["status"] == "no_artifact"):
                 row = project_row(workspace, targets[name], record, state[name]["status"])
                 action = retry_action(row) if retry else None
             else:
@@ -267,17 +281,19 @@ async def run_worker(source, output, projects, targets, state, judges, site, dat
                         archived = output / "_control/prior-attempts" / f"{name}-{time.time_ns()}"
                         archived.parent.mkdir(parents=True, exist_ok=True)
                         workspace.rename(archived)
-                    await asyncio.to_thread(copy_workspace, source / RELATIVE / name, workspace)
+                    workspace.mkdir(parents=True)
                     engine.functional_tester.errors.clear()
-                    result = await engine.evaluate_single_project(
-                        dict(name=name, task_type="frontend", framework="claude_code", model=RELATIVE.name,
-                             workspace=workspace, path=workspace), project)
+                    with project_input(source / RELATIVE / name, output / "_control") as input_dir:
+                        result = await engine.evaluate_single_project(
+                            dict(name=name, task_type="frontend", framework="claude_code", model=RELATIVE.name,
+                                 workspace=input_dir, output_workspace=workspace, path=input_dir), project)
                     status = result["status"]
                     if status != "success":
                         status = ("deployment_failed" if result.get("error") == "Service failed to start: port 3000 not available"
                                   else "execution_error")
                     record = {"status": status, "workflow_errors": dict(engine.functional_tester.errors)}
             if action:
+                record["runtime_version"] = RUNTIME_VERSION
                 atomic_json(marker, record)
             row = project_row(workspace, targets[name], record, state[name]["status"])
             rows.append(row)
@@ -295,6 +311,8 @@ def save_report(output, rows, judges):
                           "FS averages Pass indicators over 495 validation-bearing cases. L2 averages VS and FS.")
     for row in rows:
         row.update(scores(row["visual_sum"], row["prototype_count"], row["functional_passes"], row["functional_case_count"]))
+    if len(rows) == 1:
+        report["protocol"] = "Single-project verification using the frozen project prototypes and validation cases."
     temp = output / "scores.csv.tmp"
     with temp.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -310,6 +328,7 @@ def main(argv=None):
     for name in ("site", "input", "output", "datasets", "tasks"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--retry-errors", action="store_true", help="Retry tasks with execution or judge gaps")
+    parser.add_argument("--project", help="Score a single frozen project in a separate directory")
     args = parser.parse_args(argv)
     source, output = args.input.resolve(), args.output.resolve()
     site = read_json(args.site)
@@ -321,6 +340,11 @@ def main(argv=None):
         experiment, state = inference_state(source, names)
         if not all(s["status"] in TERMINAL for s in state.values()):
             raise ValueError("Inference has unfinished tasks")
+        if args.project:
+            projects = [project for project in projects if project.name == args.project]
+            if not projects or not eligible(source, args.project):
+                raise ValueError("Verification requires a frozen project with an artifact")
+            names = [args.project]
         has_artifacts = any(eligible(source, n) for n in names)
         judges = judge_settings(site, required=has_artifacts)
         image_id = prepare_image(site, args.site) if has_artifacts else None

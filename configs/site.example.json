@@ -40,6 +40,6 @@
       "max_output_tokens": 16384,
       "workflow_timeout_seconds": 900
     },
-    "workers": 4
+    "workers": 1
   }
 }

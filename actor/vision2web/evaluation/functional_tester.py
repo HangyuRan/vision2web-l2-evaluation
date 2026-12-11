@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from vision2web.evaluation.prompts import FUNCTIONAL_PROMPT
-from vision2web.core.utils import build_claude_code_env, docker_env_flags
+from vision2web.core.utils import build_claude_code_env, docker_env_flags, evaluation_command
 
 
 class FunctionalTester:
@@ -448,7 +448,7 @@ class FunctionalTester:
 
         proc = await asyncio.create_subprocess_exec(
             "docker", "exec", "-w", "/workspace", container_id,
-            "bash", "-c", script,
+            *evaluation_command("bash", "-c", script),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

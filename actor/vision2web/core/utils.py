@@ -2,12 +2,19 @@
 
 import base64
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 
 AUTO_COMPACT_WINDOW_MIN = 100_000
 AUTO_COMPACT_WINDOW_MAX = 1_000_000
+
+
+def evaluation_command(*args):
+    """Apply the login node CPU budget inside a local Podman exec session."""
+    cpus = os.environ.get("V2W_EVAL_CPU_LIST")
+    return ["taskset", "-c", cpus, *args] if cpus else list(args)
 
 
 def build_claude_code_env(

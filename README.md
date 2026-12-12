@@ -38,6 +38,65 @@ When all 66 tasks in a mode have terminal outcomes, collect and evaluate it with
 
 Compare the scores and completion counts in each mode's `evaluation/summary.json`.
 
+## Exact inference and environment specification
+
+Use this table to align runs on another server (including x86_64 + Docker environments). All inference parameters are defined in `actor/local_qwen38/portable_l2/config.json`, `actor/local_qwen38/portable_l2/serve.sh`, and `actor/vision2web/core/utils.py`.
+
+### Actor model & vLLM serving
+
+| Setting | Value |
+| --- | --- |
+| Model | `Qwen3.8-27B` |
+| Precision (`--dtype`) | `bfloat16` |
+| Serving engine | `vllm serve` (tested on `vllm 0.33.0`, `torch 2.14.0+cu132`, `transformers 5.20.2`, Python `3.11.16`) |
+| Context / model length (`--max-model-len`) | `262144` |
+| Reasoning parser (`--reasoning-parser`) | `qwen3` |
+| Tool calling | `--enable-auto-tool-choice --tool-call-parser qwen3_coder` |
+| Reasoning effort mapping (`--reasoning-effort-map`) | `{"high": "xhigh", "max": "xhigh"}` |
+| Multimodal limit | `--limit-mm-per-prompt '{"video": 0}' --skip-mm-profiling` |
+| Parallelism / memory / batching | `--tensor-parallel-size 1`, `--gpu-memory-utilization 0.88`, `--max-num-seqs 4`, `--max-num-batched-tokens 4096` |
+| Seed | `20261117` |
+
+Reference `vllm serve` command (matches `actor/local_qwen38/portable_l2/serve.sh`):
+
+```sh
+vllm serve /path/to/Qwen3.8-27B \
+  --served-model-name Qwen3.8-27B \
+  --tensor-parallel-size 1 \
+  --dtype bfloat16 \
+  --max-model-len 262144 \
+  --gpu-memory-utilization 0.88 \
+  --max-num-seqs 4 \
+  --max-num-batched-tokens 4096 \
+  --limit-mm-per-prompt '{"video": 0}' --skip-mm-profiling \
+  --reasoning-parser qwen3 \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --reasoning-effort-map '{"high": "xhigh", "max": "xhigh"}'
+```
+
+### Actor harness (Claude Code)
+
+| Setting | Value |
+| --- | --- |
+| Framework | Native Vision2Web `claude_code` (`claude` CLI `2.1.221` inside the `vision2web-sandbox` container) |
+| CLI invocation | `claude --print --verbose --output-format stream-json --include-partial-messages --dangerously-skip-permissions < <prompt_file>` |
+| Model routing env | `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` all set to `Qwen3.8-27B` |
+| Reasoning effort env | `CLAUDE_CODE_EFFORT_LEVEL=high` (mapped to `xhigh` by vLLM) |
+| Context window (auto-compact) | `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` |
+| Max output tokens | `CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000` |
+| Stream idle timeout | `CLAUDE_STREAM_IDLE_TIMEOUT_MS=3600000` |
+| Sandbox / traffic flags | `IS_SANDBOX=1`, `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` |
+| Baseline harness mode | `V2W_NO_CUSTOM_H=1` (no custom H, no task clock; native Vision2Web Level 2 frontend prompt) |
+| Task timeout | `7200` seconds (2h) or `36000` seconds (10h) via `--timeout` |
+
+### Judge & evaluation environment
+
+| Setting | Value |
+| --- | --- |
+| Visual Scorer (VS, 388 prototypes) | `gpt-6-luna`, OpenAI Responses API, `reasoning_effort=low`, `max_output_tokens=16384`, `image_detail=auto` |
+| GUI Functional Agent (FS, 495 cases) | `gpt-6.1-terra`, Claude Code + Playwright in `vision2web-sandbox` via local LiteLLM proxy (`litellm 1.110.0`), `reasoning_effort=low`, `max_output_tokens=16384`, `workflow_timeout_seconds=900` |
+| Overall Level 2 score | `(VS + FS) / 2` across all 66 frozen tasks in `configs/tasks_66.txt` |
+
 ## Evaluation
 
 Evaluation reads one host credential from `V2W_OPENAI_API_KEY` or `OPENAI_API_KEY`. The visual scorer sends prototype JPEGs and browser PNGs to `gpt-6-luna` through OpenAI Responses. The evaluator starts a temporary loopback LiteLLM proxy using `paths.litellm_python` under `storage_root`. In the sandbox, Claude Code and Playwright reach it through the Podman gateway to call `gpt-6.1-terra`. Both judges use low reasoning effort and a 16,384-token output limit. Each Claude workflow has a 900-second timeout. `judge.workers` defaults to one project at a time. The launcher bounds CPU affinity to four available CPUs per worker. On local Podman it applies the same mask inside the sandbox to the app, Claude Code and Playwright, which otherwise see all login-node CPUs. A login node's per-user task limit also covers other sessions. If the evaluator records PID denials with one worker, run the command in a Slurm CPU allocation with enough memory for the node-local VFS image.

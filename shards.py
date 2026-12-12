@@ -212,16 +212,24 @@ def link_tree(source, target):
     def visit(directory, dst, parents):
         dst.mkdir(parents=True)
         for entry in directory.iterdir():
-            real = entry.resolve(strict=True) if entry.is_symlink() else entry
-            if not real.is_relative_to(root) or real in parents:
-                raise ValueError(f'Cannot collect external or cyclic link {entry}')
             child = dst/entry.name
-            if real.is_dir():
-                visit(real, child, parents | {real})
-            elif real.is_file():
-                os.link(real, child)
-            else:
-                raise ValueError(f'Unexpected special file in collection: {entry}')
+            if entry.is_symlink():
+                try:
+                    real = entry.resolve(strict=True)
+                except (FileNotFoundError, NotADirectoryError, RuntimeError):
+                    continue
+                if not real.is_relative_to(root) or real in parents:
+                    continue
+                target = os.readlink(entry)
+                if not Path(target).is_absolute():
+                    os.symlink(target, child)
+                elif real.is_file():
+                    os.link(real, child)
+                continue
+            if entry.is_dir():
+                visit(entry, child, parents | {entry})
+            elif entry.is_file():
+                os.link(entry, child)
         shutil.copystat(directory, dst)
 
     visit(root, target, {root})

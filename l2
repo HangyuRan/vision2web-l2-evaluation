@@ -9,6 +9,12 @@ import sys
 from shards import ACTOR, PORTABLE, SITE, TASKS, Run, clean_env, collect, status, submit
 
 
+def positive_seconds(value):
+    if not value.isascii() or not value.isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError('expected a positive integer')
+    return int(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
@@ -17,6 +23,8 @@ def main():
         p.add_argument('mode')
         if action in ('submit','preflight'):
             p.add_argument('--h',type=Path)
+            p.add_argument('--timeout', type=positive_seconds, metavar='SECONDS',
+                           help='Set the per-task Actor timeout for this run mode')
         if action == 'preflight':
             p.add_argument('--task',default='en_wuzhen')
         if action == 'evaluate':
@@ -29,6 +37,8 @@ def main():
         return status(run)
     if args.action == 'collect':
         return collect(run)
+    if args.action in ('preflight', 'submit'):
+        run.prepare_timeout(args.timeout)
     output = run.base/'inference'
     env = run.env(TASKS,output,run.selected_h() if args.action != 'evaluate' else None)
     if args.action == 'submit':

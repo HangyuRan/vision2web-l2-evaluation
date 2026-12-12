@@ -362,6 +362,7 @@ async def run_probe(task, attempt):
     cfg = Config()
     cfg.datasets_dir, cfg.results_dir = settings['datasets'], attempt
     cfg.inference.framework, cfg.inference.model = 'claude_code', settings['config']['model']
+    cfg.inference.timeout = settings['config']['task_timeout_seconds']
     cfg.sandbox.image = settings['image']
     engine = InferenceEngine(cfg)
     workspace = engine._get_project_workspace(project)

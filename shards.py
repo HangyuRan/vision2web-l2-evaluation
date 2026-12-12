@@ -60,6 +60,8 @@ class Run:
         self.paths = {key: self.storage/value for key, value in self.site['paths'].items()}
         self.mode = mode
         self.base = self.storage/'runs'/mode
+        self.timeout_config = None
+        self.walltime = '02:30:00'
         self.harness = Path(harness).resolve(strict=True) if harness else None
         if mode == 'no-h' and harness:
             raise ValueError('The no-h baseline requires an empty harness.')
@@ -68,7 +70,7 @@ class Run:
             raise ValueError(f'Expected 66 sorted distinct tasks at {TASKS}')
 
     def selected_h(self):
-        if self.mode == 'no-h':
+        if self.mode == 'no-h' or (self.timeout_config and self.mode.startswith('no-h-')):
             return None
         if self.harness:
             return self.harness
@@ -76,9 +78,38 @@ class Run:
             return self.base/'h-used'
         raise ValueError(f'Pass --h PATH to start the {self.mode} condition.')
 
+    @property
+    def saved_config(self):
+        return self.base/'actor-config.json'
+
+    def prepare_timeout(self, timeout):
+        saved = self.saved_config
+        if timeout is None and not saved.exists():
+            return
+        with locked(self.base):
+            if self.mode.startswith('no-h-') and (self.harness or (self.base/'h-used').exists()):
+                raise ValueError('A named no-h baseline requires an empty harness.')
+            if saved.exists():
+                config = read(saved)
+                if timeout is not None and config['task_timeout_seconds'] != timeout:
+                    raise ValueError(f'{self.mode} uses {config["task_timeout_seconds"]} seconds/task. Use a new mode.')
+            else:
+                # Older shards (even completed ones) refer to the checkout config.
+                if (self.base/'shards').exists():
+                    raise ValueError('This mode already has shards. Omit --timeout to resume or use a new mode.')
+                config = read(PORTABLE/'config.json')
+                # Preserve the existing allowance for startup, worker setup and shutdown.
+                config['wall_seconds'] += max(0, timeout - config['task_timeout_seconds'])
+                config['task_timeout_seconds'] = timeout
+                write(saved, json.dumps(config, indent=2) + '\n')
+        self.timeout_config = saved
+        hours, remainder = divmod(config['wall_seconds'], 3600)
+        minutes, seconds = divmod(remainder, 60)
+        self.walltime = f'{hours:02}:{minutes:02}:{seconds:02}'
+
     def env(self, task_list, output, h):
         c = self.site['container']
-        env = {'V2W_ROOT':ACTOR, 'V2W_CONFIG':PORTABLE/'config.json', 'V2W_OUTPUT':output,
+        env = {'V2W_ROOT':ACTOR, 'V2W_CONFIG':self.timeout_config or PORTABLE/'config.json', 'V2W_OUTPUT':output,
                'V2W_TASK_LIST':task_list, 'V2W_H0_DIR':h or '', 'V2W_ACTOR_MODEL':MODEL,
                'V2W_CONTAINER_ENGINE':c['engine'], 'V2W_CONTAINER_BIN':c['binary'],
                'V2W_SANDBOX_IMAGE':c['image'], 'V2W_ACTOR_HOST':c['actor_host'],
@@ -145,6 +176,8 @@ def snapshot(run):
 
 def submit(run):
     with locked(run.base):
+        if run.timeout_config is None and run.saved_config.exists():
+            raise ValueError('A timeout was selected during validation. Repeat submit to use the saved settings.')
         h = snapshot(run)
         jobs = queue()
         settings = run.site['slurm']
@@ -164,7 +197,7 @@ def submit(run):
                 job, job_state = jobs[name]
             else:
                 cmd = ['sbatch', '--parsable', f'--job-name={name}', '--nodes=1', '--ntasks=1',
-                       '--gres=gpu:4', '--time=02:30:00', f'--partition={settings["partition"]}',
+                       '--gres=gpu:4', f'--time={run.walltime}', f'--partition={settings["partition"]}',
                        f'--account={settings["account"]}', f'--mem={settings["memory"]}',
                        f'--cpus-per-task={settings["cpus"]}', f'--chdir={ROOT}',
                        f'--output={logs}/inference-%j.log', f'--error={logs}/inference-%j.err']

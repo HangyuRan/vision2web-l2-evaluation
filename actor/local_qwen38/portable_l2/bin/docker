@@ -30,6 +30,9 @@ if [[ "${1:-}" == create ]]; then
   extra=()
   if [[ "$engine" == docker ]]; then
     extra+=(--add-host host.docker.internal:host-gateway)
+    if [[ -n "${V2W_EVAL_CPU_LIST:-}" ]]; then
+      extra+=(--cpuset-cpus "$V2W_EVAL_CPU_LIST")
+    fi
   else
     extra+=(--network slirp4netns:allow_host_loopback=true)
     if [[ -n "${V2W_EVAL_CPU_LIST:-}" && "${V2W_CONTAINER_SUFFIX:-}" == eval-* ]]; then
@@ -44,6 +47,7 @@ if [[ "${1:-}" == create ]]; then
   if [[ -n "${V2W_BIND_TRACE:-}" ]]; then extra+=(--volume "$V2W_BIND_TRACE:/root/.claude/projects:rw"); fi
   if [[ -n "${V2W_STREAM_LOG_DIR:-}" ]]; then
     extra+=(--volume "$V2W_STREAM_LOG_DIR/tmp:/tmp:rw")
+    extra+=(--tmpfs /claude-tmp:rw,nosuid,nodev,size=2g --env CLAUDE_CODE_TMPDIR=/claude-tmp)
     if [[ -n "${V2W_H0_DIR:-}" ]]; then
       h_root="$(realpath -e -- "$V2W_H0_DIR")"
       h_source() {
@@ -87,7 +91,7 @@ if [[ "${1:-}" == create ]]; then
     else
       extra+=(--env V2W_NO_CUSTOM_H=1)
     fi
-    if [[ -n "${V2W_H_PIP_CACHE:-}" ]]; then
+    if [[ -n "${V2W_H0_DIR:-}" && -n "${V2W_H_PIP_CACHE:-}" ]]; then
       mkdir -p "$V2W_H_PIP_CACHE"
       extra+=(--volume "$V2W_H_PIP_CACHE:/var/cache/v2w-h-pip:rw")
     fi
@@ -103,6 +107,9 @@ if [[ "$engine" == podman ]]; then
   opts=(--root "${V2W_PODMAN_ROOT:-${TMPDIR:-/tmp}/v2w-podman-$(id -u)}"
         --runroot "${V2W_PODMAN_RUNROOT:-${TMPDIR:-/tmp}/v2w-podman-run-$(id -u)}"
         --storage-driver "${V2W_PODMAN_STORAGE_DRIVER:-vfs}")
+  if command -v numactl >/dev/null 2>&1 && [[ -d /sys/devices/system/node/node3 && -d /sys/devices/system/node/node4 ]]; then
+    exec numactl --membind=0,1,2,3 "$V2W_CONTAINER_BIN" "${opts[@]}" "$@"
+  fi
   exec "$V2W_CONTAINER_BIN" "${opts[@]}" "$@"
 fi
 exec "$V2W_CONTAINER_BIN" "$@"

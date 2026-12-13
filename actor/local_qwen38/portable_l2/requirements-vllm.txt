@@ -1,0 +1,9 @@
+# This is the tested serving stack, not an architecture-specific pip freeze.
+vllm==0.33.0
+transformers==5.20.2
+torch==2.14.0
+cuda-toolkit[nvcc]==13.2.1
+flashinfer-python==0.7.2.post1
+flashinfer-cubin==0.7.2.post1
+jsonschema==4.26.0
+packaging==26.3

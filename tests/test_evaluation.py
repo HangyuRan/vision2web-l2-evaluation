@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import runpy
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,32 @@ class EvaluationTests(unittest.TestCase):
     def write(self, path, obj):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(obj))
+
+    def test_launcher_uses_l2_cpu_limits_and_engine_specific_names(self):
+        import shards
+        self.write(self.tmp / "runs/h1/inference/report.json", [])
+        site = ev.read_json(ROOT / "configs/site.example.json")
+        site["storage_root"] = str(self.tmp)
+        site["paths"]["litellm_python"] = "venvs/proxy/bin/python"
+        for engine in ("docker", "podman"):
+            site["container"]["engine"] = engine
+            self.write(self.tmp / "site.json", site)
+            with (self.subTest(engine=engine), patch.object(shards, "SITE", self.tmp / "site.json"),
+                  patch.object(sys, "argv", ["l2", "evaluate", "h1", "--project", "en_wuzhen"]),
+                  patch.object(os, "sched_getaffinity", return_value=set(range(4, 12))),
+                  patch.object(os, "sched_setaffinity") as affinity, patch.object(os, "execve") as execute):
+                runpy.run_path(str(ROOT / "l2"))["main"]()
+                affinity.assert_called_once_with(0, [4, 5, 6, 7])
+                python, argv, env = execute.call_args.args
+                self.assertEqual(python, Path(site["paths"]["benchmark_python"]))
+                self.assertEqual(argv[1], ROOT / "actor/local_qwen38/level2/evaluation/evaluate.py")
+                self.assertIn(shards.TASKS, argv)
+                self.assertIn(self.tmp / "runs/h1/verification/en_wuzhen", argv)
+                self.assertEqual(env["V2W_EVAL_CPU_LIST"], "4,5,6,7")
+                self.assertEqual(env["V2W_LITELLM_PYTHON"], str(self.tmp / "venvs/proxy/bin/python"))
+                suffix = f"-{os.getpid()}" if engine == "docker" else ""
+                self.assertRegex(env["V2W_CONTAINER_SUFFIX"], r"^eval-[0-9a-f]{12}" + suffix + "$")
+                self.assertEqual(env["V2W_H0_DIR"], "")
 
     def test_workspace_preserves_site_symlinks_and_excludes_prior_results(self):
         source = self.tmp / "source"
@@ -165,6 +192,24 @@ class JudgeExecutionTests(unittest.TestCase):
 class ResponsesJudgeTests(unittest.TestCase):
     def setUp(self):
         self.site = ev.read_json(ROOT / "configs/site.example.json")
+
+    def test_actor_and_judge_ignore_ambient_model_overrides(self):
+        from shards import clean_env
+        ambient = {name: "unwanted" for name in ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_EFFORT_LEVEL",
+                                                  "V2W_H0_DIR", "OPENAI_BASE_URL", "HF_TOKEN")}
+        with patch.dict(os.environ, dict(ambient, OPENAI_API_KEY="fixture", PATH="/bin"), clear=True):
+            self.assertEqual(clean_env(), {"PATH": "/bin"})
+            self.assertEqual(clean_env(scoring=True), {"PATH": "/bin", "OPENAI_API_KEY": "fixture"})
+
+    def test_proxy_binds_only_the_reachable_interface(self):
+        from proxy import proxy_address
+        with patch.dict(os.environ, V2W_CONTAINER_ENGINE="podman"), patch("proxy.subprocess.check_output") as inspect:
+            self.assertEqual(proxy_address(), "127.0.0.1")
+            inspect.assert_not_called()
+            os.environ["V2W_CONTAINER_ENGINE"] = "docker"
+            inspect.return_value = json.dumps([{"IPAM": {"Config": [{"Gateway": "172.17.0.1"}]}}])
+            self.assertEqual(proxy_address(), "172.17.0.1")
+            self.assertEqual(inspect.call_args.args[0], ["docker", "network", "inspect", "bridge"])
 
     def test_single_key_aliases_and_actor_isolation(self):
         from proxy import openai_key

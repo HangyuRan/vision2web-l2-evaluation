@@ -241,12 +241,15 @@ def validate(env: dict[str, str], tasks: list[str]):
     if tasks != canonical or len(set(tasks)) != 66:
         raise ValueError('Expected the 66 canonical frontend tasks in official order')
     data = validate_frontend(Path(env['V2W_DATASETS_DIR']), tasks)
-    for key in ('V2W_PYTHON', 'V2W_VLLM_PYTHON', 'V2W_CONTAINER_BIN'):
+    executables = ['V2W_PYTHON', 'V2W_VLLM_PYTHON', 'V2W_CONTAINER_BIN']
+    if 'V2W_LITELLM_PYTHON' in env:
+        executables.append('V2W_LITELLM_PYTHON')
+    for key in executables:
         path = required_file(Path(env[key]))
         if not os.access(path, os.X_OK):
             raise ValueError(f'{key} is not executable: {path}')
-    if env['V2W_CONTAINER_ENGINE'] != 'podman':
-        raise ValueError('The L2 preflight requires rootless Podman')
+    if env['V2W_CONTAINER_ENGINE'] not in ('podman', 'docker'):
+        raise ValueError('Select Podman or Docker as the container engine')
     if not required_file(Path(env['V2W_API_KEY_FILE'])).read_text().strip():
         raise ValueError('Local Actor key file is empty')
     model = Path(env['V2W_MODEL_DIR'])
@@ -291,6 +294,7 @@ def live_inventory():
     import os
     import shutil
     import sys
+    from importlib.metadata import version
     import PIL
     import numpy
     root = Path('/workspace')
@@ -304,6 +308,10 @@ def live_inventory():
     locations = map(str, [orchestrator, skills, hooks, settings, instructions])
     return {
         **actor_inputs(root),
+        'claude_tmpdir': os.environ.get('CLAUDE_CODE_TMPDIR'),
+        'claude_tmpfs': Path('/claude-tmp').is_dir() and any(
+            row[4] == '/claude-tmp' and row[row.index('-') + 1] == 'tmpfs' for row in mountinfo),
+        'playwright': version('playwright'),
         'workflow_visible': any(root.rglob('workflow.json')),
         'actor_clock': (root / '.runtime/task_clock.json').exists(),
         'workspace_clock_paths': clock_paths(root),
@@ -354,9 +362,11 @@ async def run_probe(task, attempt):
     settings = load_settings()
     env = container_env(settings)
     wrapper = str(PORTABLE / 'bin/docker')
-    info = json.loads(subprocess.check_output([wrapper, 'info', '--format', 'json'], env=env))
-    if not info['host']['security']['rootless'] or info['store']['graphDriverName'] != 'vfs':
-        raise RuntimeError('Expected rootless Podman with vfs storage')
+    podman = settings['engine'] == 'podman'
+    if podman:
+        info = json.loads(subprocess.check_output([wrapper, 'info', '--format', 'json'], env=env))
+        if not info['host']['security']['rootless'] or info['store']['graphDriverName'] != 'vfs':
+            raise RuntimeError('Expected rootless Podman with vfs storage')
     image_id = inspect_image(settings, env)
     project, = frontend_projects(settings['datasets'], [task])
     cfg = Config()
@@ -386,6 +396,7 @@ async def run_probe(task, attempt):
         observed = json.loads(stdout)
         h = Path(env['V2W_H0_DIR']) if env.get('V2W_H0_DIR') else None
         expected = {**actor_inputs(project.path), **expected_h(h), 'workflow_visible': False,
+                    'claude_tmpdir': '/claude-tmp', 'claude_tmpfs': True,
                     'actor_clock': False, 'runtime_directory': False, 'runtime_instructions': False}
         copied_matches = sorted(f'{part}/{name}' for part in ('resources', 'prototypes')
                                 for name in clock_paths(project.path / part))
@@ -400,25 +411,31 @@ async def run_probe(task, attempt):
             raise RuntimeError('Native Claude Code or Playwright skill is missing in Actor sandbox')
         return {'task': task, 'task_type': project.task_type, 'status': 'ready', 'workspace': str(workspace),
                 'h': str(h) if h else None, 'observed': observed, 'image_id': image_id,
-                'rootless': True, 'storage_driver': 'vfs', 'host_control_clock_paths': host_control_paths,
+                'engine': settings['engine'], 'rootless_podman': podman, 'host_control_clock_paths': host_control_paths,
                 'dataset_clock_paths': copied_matches, 'dependency_seconds': sandbox.dependency_seconds,
                 'dependency_log': str(attempt / 'dependency-preflight.log')}
     finally:
         # rm -f also cleans up a partially started --rm container.
-        subprocess.run([wrapper, 'rm', '-f', '--ignore', container], check=True, timeout=60, env=env,
-                       stdout=subprocess.DEVNULL)
+        remove = [wrapper, 'rm', '-f', *(['--ignore'] if podman else []), container]
+        subprocess.run(remove, check=True, timeout=60, env=env, stdout=subprocess.DEVNULL)
 
 
-def preflight(env: dict[str, str], tasks: list[str], task: str, output: Path):
+def preflight(env: dict[str, str], tasks: list[str], task: str, output: Path, *, assets=None):
     if task not in tasks:
         raise ValueError(f'Unknown frontend preflight task: {task}')
-    assets = validate(env, tasks)
+    if assets is None:
+        assets = validate(env, tasks)
     output = output.resolve()
     output.mkdir(exist_ok=True, parents=True)
     attempt = Path(tempfile.mkdtemp(prefix='attempt-', dir=output))
-    explicit = env.get('V2W_JOB_PODMAN_DIR')
-    store = Path(explicit) if explicit else Path(tempfile.mkdtemp(
-        prefix=f'v2w-l2-preflight-{os.getuid()}-', dir=env.get('SLURM_TMPDIR') or '/tmp'))
+    podman = env['V2W_CONTAINER_ENGINE'] == 'podman'
+    explicit = env.get('V2W_JOB_PODMAN_DIR') if podman else None
+    if explicit and len(os.fsencode(Path(explicit) / 'run')) > 50:
+        explicit = None
+    scratch = Path(env.get('SLURM_TMPDIR') or '/tmp')
+    if podman and len(os.fsencode(scratch / 'v2w-p-XXXXXXXX/run')) > 50:
+        scratch = Path('/tmp')
+    store = Path(explicit) if explicit else Path(tempfile.mkdtemp(prefix='v2w-p-', dir=scratch))
     runtime = {**env, 'PATH': str(PORTABLE / 'bin') + os.pathsep + env.get('PATH', os.defpath),
                'PYTHONPATH': str(ACTOR), 'PYTHONDONTWRITEBYTECODE': '1',
                'V2W_PODMAN_ROOT': str(store / 'storage'), 'V2W_PODMAN_RUNROOT': str(store / 'run'),
@@ -433,13 +450,12 @@ def preflight(env: dict[str, str], tasks: list[str], task: str, output: Path):
         print(f'CPU preflight passed for {task}: {output / "receipt.json"}', flush=True)
         return receipt
     finally:
-        if not explicit:
+        if not explicit and podman:
             # Newly created private storage contains files owned by mapped subuids.
             subprocess.run([str(PORTABLE / 'bin/docker'), 'unshare', 'rm', '-rf', '--', str(store)],
                            check=True, env=runtime, timeout=180)
-            # Podman may recreate an empty runroot on leaving its user namespace.
-            if store.exists():
-                shutil.rmtree(store)
+        if not explicit and store.exists():
+            shutil.rmtree(store)
 
 
 if __name__ == '__main__':

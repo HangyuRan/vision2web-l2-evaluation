@@ -1,0 +1,10 @@
+# Direct dependencies pinned to the baseline environment; native wheels are
+# selected for the installation host. Local launchers load the vendored Vision2Web package directly.
+click==8.5.1
+PyYAML==6.0.3
+openai==3.49.0
+playwright==1.65.0
+Pillow==13.0.0
+huggingface_hub==2.4.0
+jsonschema==4.26.0
+packaging==26.4

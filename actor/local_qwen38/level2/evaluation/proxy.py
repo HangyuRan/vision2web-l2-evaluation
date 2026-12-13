@@ -34,6 +34,19 @@ def proxy_config(settings):
     }
 
 
+def proxy_address():
+    if os.environ.get("V2W_CONTAINER_ENGINE") != "docker":
+        return "127.0.0.1"
+    # Linux Docker maps host.docker.internal to the default bridge gateway.
+    # Bind only that interface so other host interfaces don't expose the proxy.
+    bridge, = json.loads(subprocess.check_output(["docker", "network", "inspect", "bridge"], timeout=30))
+    for network in bridge["IPAM"]["Config"]:
+        gateway = network.get("Gateway")
+        if gateway and ":" not in gateway:
+            return gateway
+    raise ValueError("Docker's default bridge needs an IPv4 gateway for the functional judge")
+
+
 @contextmanager
 def managed_proxy(python, settings, container_host):
     token = "sk-" + secrets.token_urlsafe(32)
@@ -44,15 +57,15 @@ def managed_proxy(python, settings, container_host):
                    LITELLM_LOCAL_MODEL_COST_MAP="True", CONFIG_FILE_PATH=str(config),
                    PYTHONDONTWRITEBYTECODE="1")
         env.pop("PYTHONPATH", None)
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+        listener.bind((proxy_address(), 0))
+        host, port = listener.getsockname()
         proc = subprocess.Popen(
             [python, "-m", "uvicorn", "litellm.proxy.proxy_server:app", "--fd", str(listener.fileno()),
              "--no-access-log"], pass_fds=(listener.fileno(),), cwd=directory, env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             opener = build_opener(ProxyHandler({}))
-            request = Request(f"http://127.0.0.1:{port}/v1/models", headers={"Authorization": "Bearer " + token})
+            request = Request(f"http://{host}:{port}/v1/models", headers={"Authorization": "Bearer " + token})
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
                 if proc.poll() is not None:

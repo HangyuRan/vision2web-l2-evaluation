@@ -1,0 +1,65 @@
+{
+  "description": "Catalog raster artwork, rank source candidates by a prototype crop, or compare reference and browser regions.",
+  "scope": [
+    "shared",
+    "page",
+    "component",
+    "element"
+  ],
+  "limitations": [
+    "Raster only. Candidate scores are heuristic and need visual inspection."
+  ],
+  "interfaces": [
+    {
+      "entrypoint": "scripts/visual.py",
+      "protocol": "cli",
+      "inputs": {
+        "mode": {
+          "type": "string",
+          "description": "Subcommand: catalog, match, or compare."
+        },
+        "root": {
+          "type": "string",
+          "description": "Raster directory for catalog or match."
+        },
+        "options": {
+          "type": "object",
+          "description": "Mode-specific filters, crop bounds, sizing, and pagination arguments."
+        },
+        "reference": {
+          "type": "string",
+          "description": "Reference image path for match or compare."
+        },
+        "actual": {
+          "type": "string",
+          "description": "Browser image path for compare."
+        },
+        "out": {
+          "type": "string",
+          "description": "Directory for catalog or match, image path for compare."
+        }
+      },
+      "outputs": {
+        "summary": {
+          "type": "object",
+          "description": "Compact JSON for the selected mode."
+        },
+        "artifacts": {
+          "type": "array",
+          "description": "Catalog/index, ranked candidate sheet, or comparison image."
+        }
+      }
+    }
+  ],
+  "runtime_requirements": {
+    "packages": [
+      "Pillow",
+      "numpy"
+    ],
+    "commands": [
+      "python3"
+    ]
+  },
+  "id": "visual-assets",
+  "dependencies": []
+}

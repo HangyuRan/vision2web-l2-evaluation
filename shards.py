@@ -1,4 +1,4 @@
-"""Slurm submission, progress and hard-linked collection for Vision2Web Level 2."""
+"""Local and Slurm submission, progress and hard-linked collection for Vision2Web Level 2."""
 from collections import Counter
 from contextlib import contextmanager
 import fcntl
@@ -55,57 +55,90 @@ class Run:
     def __init__(self, mode, harness=None):
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', mode):
             raise ValueError('Use a mode name containing letters, digits, hyphens or underscores.')
+        if not SITE.is_file():
+            raise ValueError('Copy configs/site.example.json to configs/site.local.json and set your site paths.')
         self.site = read(SITE)
+        self.scheduler = self.site.get('scheduler', 'slurm')
+        if self.scheduler not in ('local', 'slurm'):
+            raise ValueError('Set scheduler to local or slurm.')
         self.storage = (SITE.parent/self.site['storage_root']).absolute()
         self.paths = {key: self.storage/value for key, value in self.site['paths'].items()}
         self.mode = mode
         self.base = self.storage/'runs'/mode
         self.timeout_config = None
         self.walltime = '02:30:00'
-        self.harness = Path(harness).resolve(strict=True) if harness else None
-        if mode == 'no-h' and harness:
-            raise ValueError('The no-h baseline requires an empty harness.')
+        self.harness = harness
         self.tasks = TASKS.read_text().splitlines()
         if self.tasks != sorted(set(self.tasks)) or len(self.tasks) != 66:
             raise ValueError(f'Expected 66 sorted distinct tasks at {TASKS}')
 
     def selected_h(self):
-        if self.mode == 'no-h' or (self.timeout_config and self.mode.startswith('no-h-')):
-            return None
-        if self.harness:
-            return self.harness
-        if (self.base/'h-used').is_dir():
+        prefix = self.mode.lower().split('-', 1)[0]
+        if self.harness is not None:
+            source = Path(self.harness).resolve()
+        elif (self.base/'h-used').is_dir():
             return self.base/'h-used'
-        raise ValueError(f'Pass --h PATH to start the {self.mode} condition.')
+        elif self.mode.lower() == 'no-h' or self.mode.lower().startswith('no-h-'):
+            return None
+        elif re.fullmatch(r'h[0-4]', prefix):
+            bundles = ROOT/'harnesses'
+            source = bundles/prefix.upper()
+            if not source.is_dir():
+                names = sorted(p.name for p in bundles.glob('H[0-4]') if p.is_dir())
+                raise ValueError(f'{prefix.upper()} is not bundled. Available under harnesses/: '
+                                 f'{", ".join(names) or "none"}. Pass --h /path/to/H for {self.mode}.')
+        else:
+            raise ValueError(f'Pass --h /path/to/H for mode {self.mode}.')
+        if not source.is_dir():
+            raise ValueError(f'Harness must be a directory: {source}')
+        return source
 
     @property
     def saved_config(self):
         return self.base/'actor-config.json'
 
-    def prepare_timeout(self, timeout):
+    def prepare(self, timeout, validate):
+        """Validate before freezing a mode and use the same snapshot for probe and jobs."""
+        source = self.selected_h()
         saved = self.saved_config
-        if timeout is None and not saved.exists():
-            return
-        with locked(self.base):
-            if self.mode.startswith('no-h-') and (self.harness or (self.base/'h-used').exists()):
-                raise ValueError('A named no-h baseline requires an empty harness.')
+        dst = self.base/'h-used'
+        manifest = self.base/'mode.json'
+        with locked(self.base), tempfile.TemporaryDirectory(dir=self.base, prefix='.prepare-') as tmp:
             if saved.exists():
                 config = read(saved)
                 if timeout is not None and config['task_timeout_seconds'] != timeout:
                     raise ValueError(f'{self.mode} uses {config["task_timeout_seconds"]} seconds/task. Use a new mode.')
+            elif (self.base/'shards').exists():
+                raise ValueError('This mode already has shards without frozen settings. Use a new mode.')
             else:
-                # Older shards (even completed ones) refer to the checkout config.
-                if (self.base/'shards').exists():
-                    raise ValueError('This mode already has shards. Omit --timeout to resume or use a new mode.')
                 config = read(PORTABLE/'config.json')
-                # Preserve the existing allowance for startup, worker setup and shutdown.
-                config['wall_seconds'] += max(0, timeout - config['task_timeout_seconds'])
-                config['task_timeout_seconds'] = timeout
-                write(saved, json.dumps(config, indent=2) + '\n')
+                if timeout is not None:
+                    config['wall_seconds'] += timeout - config['task_timeout_seconds']
+                    config['task_timeout_seconds'] = timeout
+            fingerprint = harness_hash(source) if source else None
+            mode = {'mode': self.mode, 'scheduler': self.scheduler,
+                    'harness': 'h-used' if source else None, 'harness_sha256': fingerprint,
+                    'task_timeout_seconds': config['task_timeout_seconds']}
+            if manifest.exists() and read(manifest) != mode:
+                raise ValueError(f'{self.mode} has different saved harness or run settings. Use a new mode.')
+            if dst.exists() and (not source or harness_hash(dst) != fingerprint):
+                raise ValueError(f'{self.mode} conflicts with its saved harness. Use a new mode.')
+            staged = dst if dst.exists() else None
+            if source and staged is None:
+                staged = Path(tmp)/'H'
+                shutil.copytree(source, staged, symlinks=True)
+                if harness_hash(staged) != fingerprint:
+                    raise ValueError('Harness changed during snapshot. Retry with a stable source.')
+            validate(self.env(TASKS, self.base/'inference', staged), self.tasks)
+            if staged and staged != dst:
+                staged.rename(dst)
+            freeze(saved, json.dumps(config, indent=2) + '\n')
+            freeze(manifest, json.dumps(mode, indent=2) + '\n')
         self.timeout_config = saved
         hours, remainder = divmod(config['wall_seconds'], 3600)
         minutes, seconds = divmod(remainder, 60)
         self.walltime = f'{hours:02}:{minutes:02}:{seconds:02}'
+        return dst if source else None
 
     def env(self, task_list, output, h):
         c = self.site['container']
@@ -118,11 +151,13 @@ class Run:
                          'vllm_python':'VLLM_PYTHON', 'local_key':'API_KEY_FILE', 'pip_cache':'H_PIP_CACHE',
                          'image_archive':'IMAGE_ARCHIVE'}.items():
             env['V2W_'+var] = self.paths[key]
+        if 'litellm_python' in self.paths:
+            env['V2W_LITELLM_PYTHON'] = self.paths['litellm_python']
         return {k:str(v) for k,v in env.items()}
 
 
 def clean_env(scoring=False):
-    env = {k:v for k,v in os.environ.items() if not k.startswith('V2W_')
+    env = {k:v for k,v in os.environ.items() if not k.startswith(('V2W_', 'ANTHROPIC_', 'CLAUDE_CODE_', 'OPENAI_'))
            and not k.endswith(('_API_KEY', '_AUTH_TOKEN')) and k not in ('HF_TOKEN','HUGGING_FACE_HUB_TOKEN')}
     if scoring:
         for k in ('OPENAI_API_KEY', 'V2W_OPENAI_API_KEY'):
@@ -154,33 +189,29 @@ def terminal(records, names):
     return set(records) == set(names) and all(row['status'] in TERMINAL for row in records.values())
 
 
-def snapshot(run):
-    source = run.selected_h()
-    if source is None:
-        return None
-    dst = run.base/'h-used'
-    if not dst.exists():
-        with tempfile.TemporaryDirectory(dir=run.base) as tmp:
-            staged = Path(tmp)/'H'
-            shutil.copytree(source, staged, symlinks=True)
-            staged.rename(dst)
-    if source != dst:
-        def contents(root):
-            return {p.relative_to(root):(p.lstat().st_mode,
-                        p.readlink() if p.is_symlink() else p.read_bytes() if p.is_file() else None)
-                    for p in root.rglob('*')}
-        if contents(source) != contents(dst):
-            raise ValueError(f'{source} differs from the saved harness at {dst}')
-    return dst
+def harness_hash(root):
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob('*')):
+        digest.update(json.dumps([path.relative_to(root).as_posix(), path.lstat().st_mode]).encode())
+        if path.is_symlink():
+            digest.update(json.dumps(os.readlink(path)).encode())
+        elif path.is_file():
+            with path.open('rb') as stream:
+                digest.update(hashlib.file_digest(stream, 'sha256').digest())
+        elif not path.is_dir():
+            raise ValueError(f'Unsupported file type in harness: {path}')
+    return digest.hexdigest()
 
 
 def submit(run):
     with locked(run.base):
-        if run.timeout_config is None and run.saved_config.exists():
-            raise ValueError('A timeout was selected during validation. Repeat submit to use the saved settings.')
-        h = snapshot(run)
-        jobs = queue()
-        settings = run.site['slurm']
+        mode = read(run.base/'mode.json')
+        h = run.base/mode['harness'] if mode['harness'] else None
+        if h and (not h.is_dir() or harness_hash(h) != mode['harness_sha256']):
+            raise ValueError('Saved harness is missing or changed. Restore the snapshot or use a new mode.')
+        jobs = queue() if run.scheduler == 'slurm' else {}
+        settings = run.site.get('slurm', {})
+        local_failed = False
         for group, names in groups(run.base, run.tasks):
             if terminal(state(group), names):
                 print(group.name, 'complete')
@@ -193,14 +224,26 @@ def submit(run):
             freeze(task_file, ''.join(n+'\n' for n in names))
             env = run.env(task_file, output, h)
             freeze(env_file, ''.join(f'{k}={shlex.quote(v)}\n' for k,v in env.items()))
+            if run.scheduler == 'local':
+                job = f'local-{os.getpid()}'
+                write(group/'job-id', job+'\n')
+                print(group.name, job, 'RUNNING', flush=True)
+                with (logs/f'inference-{job}.log').open('a') as log:
+                    result = subprocess.run([str(PORTABLE/'batch.sh'), str(env_file)], env=clean_env(),
+                                            stdout=log, stderr=subprocess.STDOUT)
+                print(group.name, job, f'EXIT {result.returncode}', flush=True)
+                local_failed |= result.returncode != 0
+                continue
             if name in jobs:
                 job, job_state = jobs[name]
             else:
                 cmd = ['sbatch', '--parsable', f'--job-name={name}', '--nodes=1', '--ntasks=1',
                        '--gres=gpu:4', f'--time={run.walltime}', f'--partition={settings["partition"]}',
-                       f'--account={settings["account"]}', f'--mem={settings["memory"]}',
+                       f'--mem={settings["memory"]}',
                        f'--cpus-per-task={settings["cpus"]}', f'--chdir={ROOT}',
                        f'--output={logs}/inference-%j.log', f'--error={logs}/inference-%j.err']
+                if settings.get('account'):
+                    cmd.append('--account='+settings['account'])
                 if settings.get('qos'):
                     cmd.append('--qos='+settings['qos'])
                 cmd.extend([str(PORTABLE/'batch.sh'), str(env_file)])
@@ -210,17 +253,34 @@ def submit(run):
                 job_state = 'SUBMITTED'
             write(group/'job-id', job+'\n')
             print(group.name, job, job_state, flush=True)
+        return 2 if local_failed else 0
+
+
+def local_status(group):
+    try:
+        with (group/'inference/_control/run.lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 'RUNNING'
+    except FileNotFoundError:
+        pass
+    return 'STOPPED'
 
 
 def status(run):
-    jobs = queue()
-    print(f'{"shard":<9} {"job":<9} {"Slurm":<13} pending running success timeout failed start.sh')
+    jobs = queue() if run.scheduler == 'slurm' else {}
+    print(f'{"shard":<9} {"job":<15} {"scheduler":<13} pending running success timeout failed start.sh')
     total = Counter()
     for group, names in groups(run.base, run.tasks):
         saved = group/'job-id'
         records = state(group)
-        job, label = jobs.get(job_name(run, group), (saved.read_text().strip() if saved.exists() else '-',
-                              'COMPLETE' if terminal(records,names) else 'OFF-QUEUE' if saved.exists() else '-'))
+        job, label = jobs.get(job_name(run, group), ('-', '-'))
+        if job == '-' and saved.exists():
+            job = saved.read_text().strip()
+            if terminal(records, names):
+                label = 'COMPLETE'
+            else:
+                label = local_status(group) if run.scheduler == 'local' else 'OFF-QUEUE'
         rows = {r['id']:r for r in read(group/'inference/report.json')} if (group/'inference/report.json').exists() else {}
         counts = Counter()
         for name in names:
@@ -235,12 +295,20 @@ def status(run):
 
 
 def print_counts(shard, job, label, c):
-    print(f'{shard:<9} {job:<9} {label:<13} {c["pending"]:7} {c["running"]:7} {c["success"]:7} '
+    print(f'{shard:<9} {job:<15} {label:<13} {c["pending"]:7} {c["running"]:7} {c["success"]:7} '
           f'{c["timeout"]:7} {c["failed"]:6} {c["start"]:8}')
 
 
+def link_file(source, target):
+    try:
+        os.link(source, target)
+    except PermissionError:
+        # Linux can forbid hard links to readable files created by rootful Docker.
+        shutil.copy2(source, target)
+
+
 def link_tree(source, target):
-    """Materialize in-tree links, keeping the unified tree entirely hard-linked."""
+    """Collect regular files and preserve safe relative links within the tree."""
     root = source.resolve(strict=True)
     def visit(directory, dst, parents):
         dst.mkdir(parents=True)
@@ -257,12 +325,12 @@ def link_tree(source, target):
                 if not Path(target).is_absolute():
                     os.symlink(target, child)
                 elif real.is_file():
-                    os.link(real, child)
+                    link_file(real, child)
                 continue
             if entry.is_dir():
                 visit(entry, child, parents | {entry})
             elif entry.is_file():
-                os.link(entry, child)
+                link_file(entry, child)
         shutil.copystat(directory, dst)
 
     visit(root, target, {root})

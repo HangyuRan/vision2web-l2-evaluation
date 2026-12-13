@@ -1,6 +1,7 @@
 #!/usr/bin/env python3.11
 """Run the 66 Vision2Web Level 2 frontend tasks."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -37,14 +38,23 @@ def main():
         return status(run)
     if args.action == 'collect':
         return collect(run)
-    if args.action in ('preflight', 'submit'):
-        run.prepare_timeout(args.timeout)
     output = run.base/'inference'
-    env = run.env(TASKS,output,run.selected_h() if args.action != 'evaluate' else None)
-    if args.action == 'submit':
+    h = None
+    assets = None
+    if args.action in ('preflight', 'submit'):
         from preflight import validate
-        validate(env, run.tasks)
-        return submit(run)
+
+        if args.action == 'preflight' and args.task not in run.tasks:
+            raise ValueError(f'Unknown frontend preflight task: {args.task}')
+
+        def validate_run(env, tasks):
+            nonlocal assets
+            assets = validate(env, tasks)
+
+        h = run.prepare(args.timeout, validate_run)
+        if args.action == 'submit':
+            return submit(run)
+    env = run.env(TASKS, output, h)
     scoring = args.action == 'evaluate'
     env = {**clean_env(scoring),**env}
     env.update(PATH=str(PORTABLE/'bin')+os.pathsep+env['PATH'],PYTHONPATH=str(ACTOR))
@@ -52,19 +62,31 @@ def main():
         from preflight import preflight
         if 'V2W_JOB_PODMAN_DIR' in os.environ:
             env['V2W_JOB_PODMAN_DIR'] = os.environ['V2W_JOB_PODMAN_DIR']
-        return preflight(env,run.tasks,args.task,run.base/'cpu-preflight'/args.task)
+        if h and 'V2W_PREFLIGHT_PIP_CACHE' in os.environ:
+            env['V2W_H_PIP_CACHE'] = os.environ['V2W_PREFLIGHT_PIP_CACHE']
+        preflight(env, run.tasks, args.task, run.base/'cpu-preflight'/args.task, assets=assets)
+        return 0
     if not (output/'report.json').is_file():
         raise ValueError('Collect all nine shards before evaluation.')
-    store = Path(os.environ.get('SLURM_TMPDIR') or '/tmp')/f'vision2web-l2-eval-{os.getuid()}'
-    env.update(V2W_PODMAN_ROOT=str(store/'storage'),V2W_PODMAN_RUNROOT=str(store/'run'),
-               V2W_CONTAINER_SUFFIX=f'eval-{run.mode}')
+    name = f'v2w-l2-eval-{os.getuid()}'
+    scratch = Path(os.environ.get('SLURM_TMPDIR') or '/tmp')
+    if len(os.fsencode(scratch / name / 'run')) > 50:
+        scratch = Path('/tmp')
+    store = scratch / name
+    tag = hashlib.sha256(os.fsencode(run.base)).hexdigest()[:12]
+    if run.site['container']['engine'] == 'docker':
+        tag += f'-{os.getpid()}'
+    env.update(V2W_PODMAN_ROOT=str(store/'storage'), V2W_PODMAN_RUNROOT=str(store/'run'),
+               V2W_CONTAINER_SUFFIX=f'eval-{tag}')
     # Podman, esbuild and browser runtimes size thread pools from the host.
     # Share a small CPU set per worker on many-core login nodes.
     available = sorted(os.sched_getaffinity(0))
-    worker_cpus = available[:4 * run.site['judge']['workers']]
+    workers = run.site['judge']['workers']
+    if type(workers) is not int or workers < 1:
+        raise ValueError('judge.workers must be a positive integer.')
+    worker_cpus = available[:4 * workers]
     os.sched_setaffinity(0, worker_cpus)
-    if run.site['container']['engine'] == 'podman':
-        env['V2W_EVAL_CPU_LIST'] = ','.join(map(str, worker_cpus))
+    env['V2W_EVAL_CPU_LIST'] = ','.join(map(str, worker_cpus))
     destination = run.base/'verification'/args.project if args.project else run.base/'evaluation'
     cmd = [ACTOR/'local_qwen38/level2/evaluation/evaluate.py', '--site',SITE,
            '--input',output,'--output',destination,'--datasets',run.paths['datasets'],'--tasks',TASKS]
@@ -78,6 +100,6 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        sys.exit(main())
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

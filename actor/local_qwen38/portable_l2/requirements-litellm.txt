@@ -1,0 +1,2 @@
+litellm[proxy]==1.110.0
+uvicorn==0.54.0

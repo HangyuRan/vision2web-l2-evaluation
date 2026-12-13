@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 from io import StringIO
 import json
 from pathlib import Path
@@ -38,11 +39,12 @@ class ShardsTest(unittest.TestCase):
             self.assertIn('--gres=gpu:4', cmd)
             name = next(item.split('=',1)[1] for item in cmd if item.startswith('--job-name='))
             self.assertNotIn(name, assigned)
-            self.assertIn(f'V2W_CONFIG={shards.PORTABLE}/config.json', shlex.split(Path(cmd[-1]).read_text()))
+            self.assertIn(f'V2W_CONFIG={run.saved_config}', shlex.split(Path(cmd[-1]).read_text()))
             job = str(3000 + len(assigned))
             assigned[name] = (job, 'PENDING')
             return job + '\n'
 
+        run.prepare(None, lambda *_: None)
         with patch.object(shards, 'queue', side_effect=lambda: dict(assigned)), \
                 patch.object(shards.subprocess, 'check_output', side_effect=submit):
             shards.submit(run)
@@ -66,13 +68,15 @@ class ShardsTest(unittest.TestCase):
     def test_timeout_comparison_uses_same_config_in_probe_and_every_job(self):
         self.local_site()
         default = shards.read(shards.PORTABLE/'config.json')
-        for mode, seconds, wall, slurm in [('no-h-2h', 7200, 9000, '02:30:00'),
-                                          ('no-h-10h', 36000, 37800, '10:30:00'),
-                                          ('no-h-short', 1, 9000, '02:30:00')]:
-            with self.subTest(mode=mode), patch('preflight.preflight') as probe:
+        budgets = [('2h', 7200, 9000, '02:30:00'), ('10h', 36000, 37800, '10:30:00')]
+        cases = [(f'{condition}-{suffix}', seconds, wall, slurm)
+                 for condition in ('no-h', 'h0', 'h1') for suffix, seconds, wall, slurm in budgets]
+        for mode, seconds, wall, slurm in [*cases, ('no-h-short', 1, 1801, '00:30:01')]:
+            with self.subTest(mode=mode), patch('preflight.validate'), patch('preflight.preflight') as probe:
                 self.cli('preflight', mode, '--timeout', str(seconds))
                 env = probe.call_args.args[0]
-                self.assertEqual(env['V2W_H0_DIR'], '')
+                expected = '' if mode.startswith('no-h') else str(self.root/'runs'/mode/'h-used')
+                self.assertEqual(env['V2W_H0_DIR'], expected)
                 config = Path(env['V2W_CONFIG'])
                 self.assertTrue(config.is_relative_to(self.root/'runs'/mode))
                 self.assertEqual(shards.read(config), dict(default, task_timeout_seconds=seconds, wall_seconds=wall))
@@ -83,7 +87,9 @@ class ShardsTest(unittest.TestCase):
                     for call in sbatch.call_args_list:
                         cmd = call.args[0]
                         self.assertIn('--time=' + slurm, cmd)
-                        self.assertIn('V2W_CONFIG=' + str(config), shlex.split(Path(cmd[-1]).read_text()))
+                        settings = shlex.split(Path(cmd[-1]).read_text())
+                        self.assertIn('V2W_CONFIG=' + str(config), settings)
+                        self.assertIn('V2W_H0_DIR=' + expected, settings)
 
     def test_submit_reuses_saved_timeout_and_rejects_changes_before_queue(self):
         self.local_site()
@@ -107,31 +113,116 @@ class ShardsTest(unittest.TestCase):
             self.cli('submit', 'no-h', '--timeout', '36000')
         self.assertFalse((base.parent.parent/'actor-config.json').exists())
 
-    def test_default_submit_detects_concurrent_override_during_validation(self):
+    def test_inferred_harnesses_and_explicit_precedence(self):
         self.local_site()
+        for mode, expected in [('no-h', None), ('NO-H-2h', None), ('no-h-2h', None), ('no-h-10h', None),
+                               ('h0', 'H0'), ('H0', 'H0'), ('h1', 'H1'), ('H1', 'H1'),
+                               ('h0-2h', 'H0'), ('h1-10h', 'H1'), ('H1-preflight-smoke', 'H1')]:
+            with self.subTest(mode=mode):
+                harness = shards.Run(mode).selected_h()
+                self.assertEqual(harness, shards.ROOT/'harnesses'/expected if expected else None)
+        external = shards.ROOT/'harnesses/H0'
+        self.assertEqual(shards.Run('h1-test', external).selected_h(), external)
+        self.assertEqual(shards.Run('custom', external).selected_h(), external)
+        for mode in ('custom', 'h2', 'H3-2h', 'h4'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'Pass --h /path/to/H'):
+                shards.Run(mode).selected_h()
 
-        def select_timeout(*_):
-            shards.Run('no-h').prepare_timeout(36000)
-
-        with patch('preflight.validate', side_effect=select_timeout), \
-                patch.object(shards, 'queue', side_effect=AssertionError), \
-                self.assertRaisesRegex(ValueError, 'Repeat submit'):
-            self.cli('submit', 'no-h')
-
-    def test_named_baseline_cannot_pick_up_a_custom_harness_on_retry(self):
+    def test_resume_prefers_snapshot_and_verifies_hash(self):
         self.local_site()
-        with patch('preflight.preflight'):
-            self.cli('preflight', 'no-h-2h', '--timeout', '7200')
+        for mode in ('custom', 'h1-10h', 'h2'):
+            with self.subTest(mode=mode), patch('preflight.validate'), patch('preflight.preflight') as probe:
+                self.cli('preflight', mode, '--h', str(shards.ROOT/'harnesses/H0'), '--timeout', '36000')
+                run = shards.Run(mode)
+                snapshot = run.base/'h-used'
+                self.assertEqual(run.selected_h(), snapshot)
+                self.assertEqual(shards.read(run.base/'mode.json')['harness_sha256'], shards.harness_hash(snapshot))
+                self.cli('preflight', mode)
+                self.assertEqual(probe.call_args.args[0]['V2W_H0_DIR'], str(snapshot))
+                (snapshot/'orchestrator.md').write_text('changed')
+                with self.assertRaisesRegex(ValueError, 'harness'):
+                    self.cli('submit', mode)
+
+    def test_failed_validation_leaves_no_frozen_settings(self):
+        self.local_site()
+        run = shards.Run('h0')
+        with patch('preflight.validate', side_effect=ValueError('invalid')), self.assertRaisesRegex(ValueError, 'invalid'):
+            self.cli('submit', 'h0')
+        for name in ('h-used', 'actor-config.json', 'mode.json', 'shards'):
+            self.assertFalse((run.base/name).exists())
+
+    def test_scheduler_default_invalid_and_changed(self):
+        self.local_site()
+        site = shards.read(shards.SITE)
+        del site['scheduler']
+        shards.SITE.write_text(json.dumps(site))
+        run = shards.Run('no-h')
+        self.assertEqual(run.scheduler, 'slurm')
+        run.prepare(None, lambda *_: None)
+        self.assertEqual(shards.read(run.base/'mode.json')['scheduler'], 'slurm')
+        shards.SITE.write_text(json.dumps(dict(site, scheduler='local')))
+        with self.assertRaisesRegex(ValueError, 'new mode'):
+            shards.Run('no-h').prepare(None, lambda *_: None)
+        shards.SITE.write_text(json.dumps(dict(site, scheduler='other')))
+        with self.assertRaisesRegex(ValueError, 'scheduler'):
+            shards.Run('no-h')
+
+    def test_preflight_freezes_harness_and_rejects_incompatible_resume(self):
+        self.local_site()
+        with patch('preflight.validate'), patch('preflight.preflight') as probe:
+            self.cli('preflight', 'h1-2h')
+            root = self.root/'runs/h1-2h'
+            self.assertEqual(probe.call_args.args[0]['V2W_H0_DIR'], str(root/'h-used'))
+            self.assertEqual(shards.read(root/'mode.json')['mode'], 'h1-2h')
+            self.assertEqual(shards.read(root/'actor-config.json')['task_timeout_seconds'], 7200)
             with self.assertRaisesRegex(ValueError, 'harness'):
-                self.cli('preflight', 'no-h-2h', '--h', str(self.root))
+                self.cli('preflight', 'h1-2h', '--h', str(shards.ROOT/'harnesses/H0'))
+            self.cli('preflight', 'no-h')
+            with self.assertRaisesRegex(ValueError, 'harness'):
+                self.cli('preflight', 'no-h', '--h', str(shards.ROOT/'harnesses/H1'))
 
-    def test_existing_named_harness_mode_still_requires_h_without_override(self):
+    def test_local_submit_runs_shards_without_slurm_and_skips_completed_work(self):
         self.local_site()
-        with patch('preflight.preflight') as probe:
-            with self.assertRaisesRegex(ValueError, 'Pass --h'):
-                self.cli('preflight', 'no-h-custom')
-            self.cli('preflight', 'no-h-custom', '--h', str(self.root))
-            self.assertEqual(probe.call_args.args[0]['V2W_H0_DIR'], str(self.root))
+        site = shards.read(shards.SITE)
+        site['scheduler'] = 'local'
+        shards.SITE.write_text(json.dumps(site))
+        run = shards.Run('h1-10h')
+        run.prepare(36000, lambda *_: None)
+        group, names = shards.groups(run.base, run.tasks)[0]
+        state = group/'inference/_control/state.json'
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps({'projects': {name: {'status': 'success'} for name in names}}))
+        with patch.object(shards, 'queue', side_effect=AssertionError('local must not call Slurm')), \
+                patch.object(shards.subprocess, 'run') as batch:
+            batch.return_value.returncode = 0
+            self.assertEqual(shards.submit(run), 0)
+        self.assertEqual(batch.call_count, 8)
+        self.assertFalse((group/'site.env').exists())
+        for call in batch.call_args_list:
+            script, site_env = call.args[0]
+            self.assertEqual(Path(script).name, 'batch.sh')
+            settings = shlex.split(Path(site_env).read_text())
+            self.assertIn(f'V2W_H0_DIR={run.base}/h-used', settings)
+            self.assertIn(f'V2W_CONFIG={run.saved_config}', settings)
+            self.assertEqual(shards.read(run.saved_config)['task_timeout_seconds'], 36000)
+
+    def test_local_status_reports_live_inference_lock(self):
+        self.local_site()
+        site = shards.read(shards.SITE)
+        site['scheduler'] = 'local'
+        shards.SITE.write_text(json.dumps(site))
+        run = shards.Run('no-h')
+        group = shards.groups(run.base, run.tasks)[0][0]
+        lock_path = group/'inference/_control/run.lock'
+        lock_path.parent.mkdir(parents=True)
+        (group/'job-id').write_text('local-42\n')
+        with lock_path.open('a') as lock, redirect_stdout(StringIO()) as stdout:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            shards.status(run)
+            self.assertIn('RUNNING', stdout.getvalue())
+        with redirect_stdout(StringIO()) as stdout:
+            shards.status(run)
+            self.assertIn('STOPPED', stdout.getvalue())
 
     def test_invalid_timeout_rejected_by_cli(self):
         for action in ('preflight', 'submit'):
@@ -185,6 +276,18 @@ class ShardsTest(unittest.TestCase):
                 for path in (shards.WORKSPACES/name/'start.sh', Path('_control/attempts')/name/'1/receipt.json'):
                     self.assertTrue((dst/path).samefile(group/'inference'/path))
                     self.assertFalse((dst/path).is_symlink())
+
+    def test_collect_preserves_executable_when_docker_ownership_blocks_hard_links(self):
+        workspace = self.root/'workspace'
+        workspace.mkdir()
+        script = workspace/'start.sh'
+        script.write_text('#!/bin/sh\nexit 0\n')
+        script.chmod(0o755)
+        with patch.object(shards.os, 'link', side_effect=PermissionError):
+            shards.link_tree(workspace, self.root/'collected')
+        copy = self.root/'collected/start.sh'
+        self.assertEqual(copy.read_bytes(), script.read_bytes())
+        self.assertEqual(copy.stat().st_mode, script.stat().st_mode)
 
 
 if __name__ == '__main__':

@@ -20,6 +20,7 @@ if [[ "${V2W_CONTAINER_ENGINE:-docker}" == podman ]]; then default_host=127.0.0.
 exec "$python_bin" "$(dirname "$python_bin")/vllm" serve "$V2W_MODEL_DIR" \
   --served-model-name "$V2W_ACTOR_MODEL" \
   --host "${V2W_VLLM_HOST:-${V2W_MODEL_HOST:-$default_host}}" --port "${V2W_MODEL_PORT:-31000}" \
+  --seed "${V2W_SEED:-20261117}" \
   --tensor-parallel-size "${V2W_TENSOR_PARALLEL_SIZE:-1}" \
   --dtype "$V2W_DTYPE" --max-model-len "${V2W_MAX_MODEL_LEN:-262144}" \
   --gpu-memory-utilization "${V2W_GPU_MEMORY_UTILIZATION:-0.88}" \

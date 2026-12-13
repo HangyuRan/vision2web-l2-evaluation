@@ -196,7 +196,7 @@ class Backend(HistoricalBackend):
         options = {'model': 'ACTOR_MODEL', 'dtype': 'DTYPE',
                    'max_num_batched_tokens': 'MAX_NUM_BATCHED_TOKENS', 'reasoning_parser': 'REASONING_PARSER',
                    'tool_call_parser': 'TOOL_CALL_PARSER', 'reasoning_effort_map': 'REASONING_EFFORT_MAP',
-                   'limit_mm_per_prompt': 'LIMIT_MM_PER_PROMPT'}
+                   'limit_mm_per_prompt': 'LIMIT_MM_PER_PROMPT', 'seed': 'SEED'}
         for field, name in options.items():
             value = self.config[field]
             env['V2W_' + name] = json.dumps(value) if isinstance(value, dict) else str(value)

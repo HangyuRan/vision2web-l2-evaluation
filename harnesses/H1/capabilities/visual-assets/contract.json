@@ -1,0 +1,73 @@
+{
+  "description": "Catalog raster artwork, rank source candidates by a prototype crop, or compare reference and browser regions.",
+  "scope": [
+    "shared",
+    "page",
+    "component",
+    "element"
+  ],
+  "limitations": [
+    "Raster only. Candidate scores are heuristic and need visual inspection."
+  ],
+  "interfaces": [
+    {
+      "entrypoint": "scripts/visual.py",
+      "protocol": "cli",
+      "inputs": {
+        "mode": {
+          "type": "string",
+          "description": "Subcommand: catalog, match, compare, or compare-set."
+        },
+        "root": {
+          "type": "string",
+          "description": "Raster directory for catalog or match."
+        },
+        "options": {
+          "type": "object",
+          "description": "Mode-specific filters, crop bounds, sizing, pagination, or capture aliases."
+        },
+        "reference": {
+          "type": "string",
+          "description": "Reference image path for match or compare."
+        },
+        "actual": {
+          "type": "string",
+          "description": "Browser image path for compare."
+        },
+        "out": {
+          "type": "string",
+          "description": "Directory for catalog, match, or compare-set, and image path for compare."
+        },
+        "references": {
+          "type": "string",
+          "description": "Directory of JPG reference screenshots for compare-set."
+        },
+        "captures": {
+          "type": "string",
+          "description": "Directory of PNG browser captures for compare-set."
+        }
+      },
+      "outputs": {
+        "summary": {
+          "type": "object",
+          "description": "Compact JSON for the selected mode."
+        },
+        "artifacts": {
+          "type": "array",
+          "description": "Catalog/index, ranked candidate sheet, comparison image, or matched images and pairs.json."
+        }
+      }
+    }
+  ],
+  "runtime_requirements": {
+    "packages": [
+      "Pillow",
+      "numpy"
+    ],
+    "commands": [
+      "python3"
+    ]
+  },
+  "id": "visual-assets",
+  "dependencies": []
+}

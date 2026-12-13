@@ -8,7 +8,7 @@ source "$site"
 set +a
 here="${V2W_ROOT:?Missing Actor root}/local_qwen38/portable_l2"
 output="${V2W_OUTPUT:?Missing inference output}"
-receipt="$output/_control/submissions/${SLURM_JOB_ID:?Missing Slurm job ID}.exit"
+receipt="$output/_control/submissions/${SLURM_JOB_ID:-local-$$}.exit"
 mkdir -p "$(dirname "$receipt")"
 job_tmp=
 save_exit_code() {
@@ -16,7 +16,7 @@ save_exit_code() {
   # Rootless vfs layers can contain files owned by subordinate UIDs.
   # Every command here operates on this batch's private mktemp directory.
   if [[ -n "$job_tmp" ]]; then
-    if [[ -d "$job_tmp/storage" ]]; then
+    if [[ "$V2W_CONTAINER_ENGINE" == podman && -d "$job_tmp/storage" ]]; then
       "$here/bin/docker" rm --force --all >/dev/null 2>&1 || true
       "$here/bin/docker" unshare rm -rf -- "$job_tmp/storage" || true
     fi
@@ -45,12 +45,15 @@ trap 'forward_signal HUP' HUP
 export V2W_ALLOCATION_STARTED_AT="$(date +%s)"
 export V2W_CONFIG="${V2W_CONFIG:-$here/config.json}"
 export V2W_CONTAINER_ENGINE="${V2W_CONTAINER_ENGINE:-podman}"
-[[ "$V2W_CONTAINER_ENGINE" == podman && "$EUID" != 0 ]] || { echo "Rootless Podman is required" >&2; exit 2; }
+[[ "$V2W_CONTAINER_ENGINE" != podman || "$EUID" != 0 ]] || { echo "Rootless Podman is required" >&2; exit 2; }
 export V2W_PODMAN_STORAGE_DRIVER=vfs
-export V2W_CONTAINER_BIN="${V2W_CONTAINER_BIN:-$(command -v podman)}"
+export V2W_CONTAINER_BIN="${V2W_CONTAINER_BIN:-$(command -v "$V2W_CONTAINER_ENGINE")}"
 export PATH="$here/bin:$PATH"
 export PYTHONPATH="$V2W_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-job_tmp="$(mktemp -d -- "${SLURM_TMPDIR:-/tmp}/v2w-${UID}-$SLURM_JOB_ID-XXXXXXXX")"
+scratch="${SLURM_TMPDIR:-/tmp}"
+runroot_example="$scratch/v2w-b-XXXXXXXX/run"
+if [[ "$V2W_CONTAINER_ENGINE" == podman && $(LC_ALL=C printf %s "$runroot_example" | wc -c) -gt 50 ]]; then scratch=/tmp; fi
+job_tmp="$(mktemp -d -- "$scratch/v2w-b-XXXXXXXX")"
 export V2W_SCRATCH="$job_tmp" PYTHONDONTWRITEBYTECODE=1
 export V2W_PODMAN_ROOT="$job_tmp/storage" V2W_PODMAN_RUNROOT="$job_tmp/run"
 cd "$V2W_ROOT"

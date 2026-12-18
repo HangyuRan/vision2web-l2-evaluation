@@ -86,5 +86,5 @@ class ServeCommand(unittest.TestCase):
                             '--tool-call-parser': 'qwen3_coder'}.items():
             self.assertEqual(args[args.index(flag) + 1], value)
         effort = json.loads(args[args.index('--reasoning-effort-map') + 1])
-        self.assertEqual(effort, {'high': 'high', 'max': 'high'})
+        self.assertEqual(effort, {'high': 'xhigh', 'max': 'xhigh'})
         self.assertIn('--enable-auto-tool-choice', args)

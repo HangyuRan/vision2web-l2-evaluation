@@ -24,8 +24,8 @@
   "reasoning_parser": "qwen3",
   "tool_call_parser": "qwen3_coder",
   "reasoning_effort_map": {
-    "high": "high",
-    "max": "high"
+    "high": "xhigh",
+    "max": "xhigh"
   },
   "limit_mm_per_prompt": {
     "video": 0

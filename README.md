@@ -128,7 +128,7 @@ The Actor uses [config.json](actor/local_qwen38/portable_l2/config.json), [serve
 | Context / model length (`--max-model-len`) | `262144` |
 | Reasoning parser (`--reasoning-parser`) | `qwen3` |
 | Tool calling | `--enable-auto-tool-choice --tool-call-parser qwen3_coder` |
-| Reasoning effort mapping (`--reasoning-effort-map`) | `{"high": "xhigh", "max": "xhigh"}` |
+| Reasoning effort mapping (`--reasoning-effort-map`) | `{"high": "high", "max": "high"}` |
 | Multimodal limit | `--limit-mm-per-prompt '{"video": 0}' --skip-mm-profiling` |
 | Parallelism / memory / batching | `--tensor-parallel-size 1`, `--gpu-memory-utilization 0.88`, `--max-num-seqs 4`, `--max-num-batched-tokens 4096` |
 | Seed | `20261117` |
@@ -148,7 +148,7 @@ vllm serve /path/to/Qwen3.8-27B \
   --limit-mm-per-prompt '{"video": 0}' --skip-mm-profiling \
   --reasoning-parser qwen3 \
   --enable-auto-tool-choice --tool-call-parser qwen3_coder \
-  --reasoning-effort-map '{"high": "xhigh", "max": "xhigh"}'
+  --reasoning-effort-map '{"high": "high", "max": "high"}'
 ```
 
 ### Actor harness (Claude Code)
@@ -158,7 +158,7 @@ vllm serve /path/to/Qwen3.8-27B \
 | Framework | Native Vision2Web `claude_code` (`claude` CLI `2.1.221` inside the `vision2web-sandbox` container) |
 | CLI invocation | `claude --print --verbose --output-format stream-json --include-partial-messages --dangerously-skip-permissions < <prompt_file>` |
 | Model routing env | `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` all set to `Qwen3.8-27B` |
-| Reasoning effort env | `CLAUDE_CODE_EFFORT_LEVEL=high` (mapped to `xhigh` by vLLM) |
+| Reasoning effort env | `CLAUDE_CODE_EFFORT_LEVEL=high` (mapped 1:1 to `high` by vLLM (not `xhigh`)) |
 | Context window (auto-compact) | `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000` |
 | Max output tokens | `CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000` |
 | Stream idle timeout | `CLAUDE_STREAM_IDLE_TIMEOUT_MS=3600000` |

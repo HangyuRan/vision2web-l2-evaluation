@@ -2,24 +2,46 @@
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "Bash|Write|Edit|MultiEdit",
+        "matcher": "^(Write|Edit|Bash)$",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /workspace/.claude/hooks/launcher_checkpoint.py",
-            "timeout": 3
+            "command": "python3 /workspace/.claude/hooks/post_tool_delivery_guard.py",
+            "timeout": 10
           }
         ]
       }
     ],
     "Stop": [
       {
-        "matcher": "",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /workspace/.claude/hooks/launcher_checkpoint.py",
-            "timeout": 3
+            "command": "python3 /workspace/.claude/hooks/stop_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /workspace/.claude/hooks/precompact_checkpoint.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /workspace/.claude/hooks/session_start_restore.py",
+            "timeout": 15
           }
         ]
       }

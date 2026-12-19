@@ -1,0 +1,41 @@
+{
+  "id": "site-verify",
+  "description": "Deterministic Playwright probe of a locally served frontend app: required-route direct entry and reload checks, one-level same-origin link crawl, declarative interaction tests, an automatic per-route interaction smoke test, capture of pageerrors, console errors, failed requests (with deliberate in-flight cancellations classified as non-fatal req_aborted) and HTTP>=400 responses, blank-page detection, full-page screenshots, and side-by-side prototype-vs-render comparison images. JSON report with per-route, per-interaction and per-auto-click defect evidence.",
+  "scope": ["website", "page"],
+  "dependencies": [],
+  "interfaces": [
+    {
+      "entrypoint": "scripts/probe.py",
+      "protocol": "cli",
+      "inputs": {
+        "--base": {"type": "string", "description": "Base URL of the running app, e.g. http://localhost:3000 (required)."},
+        "--routes": {"type": "array", "description": "Required routes to verify, in order (default [\"/\"])."},
+        "--interactions": {"type": "string", "description": "Path to JSON interaction spec: list of {name, route, steps[]} with click/click_text/fill/press/wait_ms/expect_text/expect_visible/expect_gone/expect_count steps."},
+        "--prototype-map": {"type": "array", "description": "Pairs '<prototype image path>=<route>' for side-by-side comparison images."},
+        "--screenshots": {"type": "string", "description": "Directory for screenshots and comparison images (required)."},
+        "--report": {"type": "string", "description": "Optional path to also write the JSON report to."},
+        "--crawl": {"type": "integer", "description": "Max same-origin links to crawl (default 15)."},
+        "--viewport": {"type": "string", "description": "Viewport WxH, default 1920x1080."},
+        "--goto-timeout-ms": {"type": "integer", "description": "Navigation timeout in ms (default 30000)."},
+        "--settle-ms": {"type": "integer", "description": "Stabilization wait after each navigation in ms (default 2000)."},
+        "--no-auto-clicks": {"type": "boolean", "description": "Disable the automatic per-route interaction smoke test (default: enabled)."},
+        "--auto-click-cap": {"type": "integer", "description": "Max interactive controls to auto-click per route (default 10)."}
+      },
+      "outputs": {
+        "exit_code": {"type": "integer", "description": "0 clean (routes ok, zero crawl errors, all spec interactions pass, auto sweep has no hard errors), 1 defects found, 2 usage or environment error."},
+        "stdout_json": {"type": "object", "description": "Report: summary counts (incl. req_aborted, auto_clicks_total/failed), routes/crawled per-route state (status, h1, blank, reload_ok, screenshot, pageerrors, console_errors, reqfailed, req_aborted, http_errors), interactions results, auto_interactions per-route (tested, errors, consoles, navigations, skipped, ok), comparisons."}
+      }
+    }
+  ],
+  "limitations": [
+    "Crawl is one level deep over same-origin links found on the required routes; dynamically generated links beyond that are not visited.",
+    "Console warnings are counted but do not fail the probe; console errors do.",
+    "Request-failures with errorText ERR_ABORTED or ERR_INCOMPLETE_CHUNKED_ENCODING are treated as deliberate in-flight cancellations (req_aborted) and do not fail the probe; other request failures (reqfailed) do.",
+    "The automatic interaction smoke test clicks up to --auto-click-cap visible controls per route; it gates the exit code only on hard defects (new page error or HTTP>=400), not on console-only fallout, and skips controls it cannot click. It is a coverage net, not a substitute for a hand-written interaction spec.",
+    "Requires a locally reachable base URL; no network access is used for anything else."
+  ],
+  "runtime_requirements": {
+    "packages": ["playwright", "Pillow"],
+    "commands": ["python3", "chromium"]
+  }
+}

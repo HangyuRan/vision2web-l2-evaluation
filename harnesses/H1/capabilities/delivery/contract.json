@@ -1,0 +1,31 @@
+{
+  "id": "delivery",
+  "description": "Offline delivery-contract verification: static checks on start.sh (shebang, executable, cd to own dir, port, foreground exec, no backgrounding, --strictPort for vite, no blind process kills), README.md, and static-build shape; then a cold-start probe that launches start.sh from a clean temporary cwd in its own process group, polls the port with a bounded timeout, verifies real page content, local asset loading (HTTP-level and browser-level), and kills only the spawned process group.",
+  "scope": ["website"],
+  "dependencies": [],
+  "interfaces": [
+    {
+      "entrypoint": "scripts/preflight.py",
+      "protocol": "cli",
+      "inputs": {
+        "--workspace": {"type": "string", "description": "Workspace root containing start.sh (default /workspace)."},
+        "--port": {"type": "integer", "description": "Expected port (default 3000)."},
+        "--timeout": {"type": "integer", "description": "Max seconds to wait for the server (default 45)."},
+        "--report": {"type": "string", "description": "Optional path to also write the JSON report to."}
+      },
+      "outputs": {
+        "exit_code": {"type": "integer", "description": "0 all required checks pass, 1 required checks failed, 2 usage error."},
+        "stdout_json": {"type": "object", "description": "Report: static per-check results, dynamic probe evidence (server up, root content, broken assets, browser errors, server_log_tail on failure), overall_pass, problems list."}
+      }
+    }
+  ],
+  "limitations": [
+    "Dynamic probe is skipped when the port is already in use (it never kills unrelated processes).",
+    "Browser-level checks are marked unavailable (not failed) when no chromium binary can be launched.",
+    "Validates the delivery artifact in the current container; fresh-container cold-start claims additionally require an equivalent isolated environment."
+  ],
+  "runtime_requirements": {
+    "packages": ["playwright"],
+    "commands": ["python3", "node", "chromium"]
+  }
+}

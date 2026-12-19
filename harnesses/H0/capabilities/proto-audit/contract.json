@@ -1,0 +1,32 @@
+{
+  "id": "proto-audit",
+  "description": "One-shot deterministic inventory of design inputs: scaled whole-page overviews and detail strips for every prototype screenshot, plus a complete manifest (path, kind, size, pixel dimensions) of the local static assets. Replaces ad-hoc per-section image cropping.",
+  "scope": ["website"],
+  "dependencies": [],
+  "interfaces": [
+    {
+      "entrypoint": "scripts/overview.py",
+      "protocol": "cli",
+      "inputs": {
+        "--prototypes": {"type": "string", "description": "Directory containing one screenshot per target page (required)."},
+        "--resources": {"type": "string", "description": "Directory containing the local static assets (required)."},
+        "--out": {"type": "string", "description": "Output directory for generated overview images and strips (required)."},
+        "--max-width": {"type": "integer", "description": "Width in px for full-page overviews (default 1400)."},
+        "--strip-width": {"type": "integer", "description": "Width in px for detail strips (default 1600)."},
+        "--strips": {"type": "integer", "description": "Number of vertical detail strips per prototype, 0-6 (default 3)."}
+      },
+      "outputs": {
+        "exit_code": {"type": "integer", "description": "0 success, 1 I/O or decode failure, 2 usage error."},
+        "stdout_json": {"type": "object", "description": "Report with prototypes[] (file, width, height, overview, strips[]), assets[] (path, kind, bytes, optional width/height), counts, out_dir."}
+      }
+    }
+  ],
+  "limitations": [
+    "Raster images only for dimension probing; SVG and other vector/data files are listed without pixel dimensions.",
+    "Unreadable prototype files are reported per-entry with an error field; remaining files are still processed."
+  ],
+  "runtime_requirements": {
+    "packages": ["Pillow"],
+    "commands": ["python3"]
+  }
+}

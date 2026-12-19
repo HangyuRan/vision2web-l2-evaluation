@@ -92,16 +92,17 @@ Use the exact run name for status, collection and scoring, for example `./l2 sta
 
 ## Bundled harnesses and read-only mounts
 
-- Without an explicit `--h`, **`no-h`** and `no-h-*` use the native Actor with `V2W_NO_CUSTOM_H=1`, no harness volumes and no harness pip cache.
-- **[H0](harnesses/H0)** is the bootstrap harness. Its `offline-launch`, `desktop-check` and `visual-assets` skills support deployment, browser checks and asset comparison. A `PostToolUse` checkpoint reminds the Actor to provide a root `start.sh`.
-- **[H1](harnesses/H1)** is the round-2 evolved harness. It upgrades the three capabilities and their instructions for route coverage, interaction checks and offline delivery. It keeps `PostToolUse` and adds a one-shot `Stop` guard when the launcher is missing or empty.
+- Without an explicit `--h`, **`no-h`** and `no-h-*` use the native Actor with `V2W_NO_CUSTOM_H=1` and no harness volumes.
+- **[H0](harnesses/H0)** is the validated bootstrap harness (`v6`). It bundles 4 component layers: `orchestrator.md`, `capabilities/` (`delivery`, `proto-audit`, `site-verify` with executable scripts), `agents/` (`delivery-agent`, `site-auditor`), and `hooks/` + `settings.json` (`PostToolUse`, `PreCompact`, `SessionStart`, `Stop`).
+- **[H1](harnesses/H1)** is the validated evolved harness (`H0 -> H1`). Grounded in OOD WebUniverse L2 trajectories and live site audits, it fixes a Playwright 1.65 `Request.failure` crash in `probe.py`, filters benign `ERR_ABORTED`/`ERR_INCOMPLETE_CHUNKED_ENCODING` noise during SPA navigation, and adds interactive auto-click sweeping plus `/favicon.ico` 404 detection in `preflight.py`.
 
-The wrapper mounts the three layers of `H = (O, C, G)` from the frozen snapshot for each Actor container.
+The wrapper mounts all four layers of `H` from the frozen snapshot for each Actor container.
 
 | Layer | Snapshot source | Read-only container target |
 | --- | --- | --- |
 | O · orchestration | `orchestrator.md` | `/workspace/CLAUDE.md` |
 | C · capabilities | `capabilities/` | `/workspace/.claude/skills` |
+| A · subagents | `agents/` | `/workspace/.claude/agents` |
 | G · hook registration | `settings.json` | `/root/.claude/settings.json` |
 | G · hook programs | `hooks/` | `/workspace/.claude/hooks` |
 

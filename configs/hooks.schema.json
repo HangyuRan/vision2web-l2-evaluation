@@ -7,7 +7,7 @@
   "properties": {
     "hooks": {
       "type": "object",
-      "propertyNames": {"enum": ["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"]},
+      "propertyNames": {"enum": ["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "PreCompact", "SessionStart"]},
       "additionalProperties": {"type": "array", "items": {"$ref": "#/$defs/matcher"}}
     }
   },
